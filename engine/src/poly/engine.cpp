@@ -1481,6 +1481,17 @@ struct Engine::AsyncRank {
     Scratch main_scratch;
     std::vector<uint8_t> main_resident;
     std::vector<SwapPair> main_pairs;
+
+    // #1527: stop worker on every destruction path so a late restart never destroys a joinable std::thread.
+    ~AsyncRank() {
+        {
+            std::lock_guard<std::mutex> l(mu);
+            quit = true;
+        }
+        cv.notify_all();
+        done_cv.notify_all();
+        if (worker.joinable()) worker.join();
+    }
 };
 namespace {
 
@@ -1547,6 +1558,7 @@ void step_way_took(const Engine* e, int r, bool halves, double ms) {
 Engine::Engine() = default;
 
 Engine::~Engine() {
+    shutting_down_ = true;   // #1527: no swap worker may (re)start while Engine tears down
     step_way_forget(this);
     if (graph_stats_ && (pass_hits_ > 0 || pass_captures_ > 0)) {
         std::fprintf(stderr,
@@ -1628,6 +1640,7 @@ Engine::~Engine() {
     if (metal_dq_cache_used_) dq_cache_free(st_);
     metal_dq_cache_used_ = false;
 #endif
+    drain_retiring_mirrors();
     free_pieces(mirror_blocks_);
     free_pieces(lock_blocks_);
     for (const auto& r : pinned_host_ranges_)
@@ -1675,6 +1688,9 @@ Engine::~Engine() {
     }
     for (void* e : swap_pin_ev_)
         if (e) cudaEventDestroy((cudaEvent_t) e);
+    for (void* e : mirror_retire_ev_pool_)
+        if (e) cudaEventDestroy((cudaEvent_t) e);
+    mirror_retire_ev_pool_.clear();
     for (void* e : loan_ret_.events)
         if (e) cudaEventDestroy((cudaEvent_t) e);
     loan_ret_.events.clear();
@@ -6187,6 +6203,7 @@ void Engine::stage_pins() {
 
 // The thread and the stream that bring experts into the cache while an answer is written (follow()).
 void Engine::start_swaps() {
+    if (shutting_down_) return;   // #1527: teardown guard
     if (swap_ || cached_ == 0 || opt_.expert_swaps == 0) return;
     OnCard here(device_, split_);
 #if defined(STRATA_GPU_METAL)
@@ -6213,6 +6230,7 @@ void Engine::start_swaps() {
 }
 
 void Engine::start_async_ranker() {
+    if (shutting_down_) return;   // #1527: teardown guard
     if (!async_swap_ || async_rank_ || n_swap_ == 0) return;
     auto ar = std::make_unique<AsyncRank>();
     AsyncRank* const p = ar.get();
@@ -6392,18 +6410,11 @@ void Engine::start_async_ranker() {
 
 void Engine::stop_async_ranker() {
     if (!async_rank_) return;
-    {
-        std::lock_guard<std::mutex> l(async_rank_->mu);
-        async_rank_->quit = true;
-    }
-    async_rank_->cv.notify_all();
-    async_rank_->done_cv.notify_all();
-    if (async_rank_->worker.joinable()) async_rank_->worker.join();
     if (async_rank_hits_ + async_rank_misses_ > 0) {
         std::fprintf(stderr, "strata-poly: async swap ranker: %lld hits, %lld misses\n",
                      (long long) async_rank_hits_, (long long) async_rank_misses_);
     }
-    async_rank_.reset();
+    async_rank_.reset();   // #1527: ~AsyncRank() sets quit, notifies, and joins
 }
 
 void Engine::rank_swaps_fast(const std::vector<float>& recent, const std::vector<uint8_t>& resident,
@@ -6639,6 +6650,7 @@ void Engine::resize_card_cache(int mib) {
     // Drain in-flight swaps via settle_swaps() so pool_pin_[s.from], s.mirror, and s.spare are released cleanly
     // instead of leaking pins/spares or leaving stale metadata on Swap slots reused by later grow_cache() refills.
     settle_swaps();
+    drain_retiring_mirrors();
     for (int j = 0; j < n_swap_; ++j) {
         Swap& s = swap_[(size_t) j];
         s.at.store(Swap::kFree);
@@ -8583,6 +8595,7 @@ void Engine::follow(int written) {
         }
     }
 #endif
+    reclaim_retiring_mirrors(-1);
     int n_free = 0;
     for (int j = 0; j < n_swap_; ++j) {
         Swap& s = swap_[(size_t) j];
@@ -8594,7 +8607,7 @@ void Engine::follow(int written) {
             invalidate_trim_dropped(s.il, s.e);
             slots_table_dirty_ = true;
             coming_[(size_t) s.il * ne + (size_t) s.e] = 0;
-            if (s.mirror && !(s.adds && refills_mirror())) mirror_give(s.il, s.e);
+            if (s.mirror && !(s.adds && refills_mirror())) mirror_give_async(s.il, s.e);
             if (s.spare) {
                 mirror_of_[(size_t) s.out] = s.spare;
                 if (!mirror_pin_of_.empty()) mirror_pin_of_[(size_t) s.out] = 1;
@@ -16777,6 +16790,7 @@ void Engine::build_mirror() {
     // the mapping's pages of every routed expert leave the working set: the mirror has the ones outside VRAM
     for (const Layer& L : layers_)
         if (L.moe) expert_bytes(L, 0, n_expert_, drop_pages);
+    drain_retiring_mirrors();
     mirror_blocks_ = std::move(got);
     mirror_of_ = std::move(table);
     mirror_pin_of_ = std::move(pin_table);
@@ -16948,7 +16962,13 @@ void Engine::build_mirror() {
 
 uint8_t* Engine::mirror_take(int il) {
     const int c = layers_[(size_t) il].trade;
-    if (mirror_spare_.empty() || c < 0 || mirror_spare_[(size_t) c].empty()) return nullptr;
+    if (mirror_spare_.empty() || c < 0) return nullptr;
+#if !defined(STRATA_GPU_METAL)
+    if (mirror_spare_[(size_t) c].empty() && !mirror_retiring_.empty()) {
+        reclaim_retiring_mirrors(c);
+    }
+#endif
+    if (mirror_spare_[(size_t) c].empty()) return nullptr;
     uint8_t* s = mirror_spare_[(size_t) c].back();
     mirror_spare_[(size_t) c].pop_back();
     return s;
@@ -17377,6 +17397,197 @@ void Engine::mirror_give(int il, int e) {
     }
     m = nullptr;
     if (!mirror_pin_of_.empty()) mirror_pin_of_[idx] = 0;
+}
+
+bool Engine::st_is_capturing() const noexcept {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
+    return false;
+#else
+    if (!st_) return false;
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    const cudaError_t err = cudaStreamIsCapturing(cs(st_), &cap);
+    if (err != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    return cap != cudaStreamCaptureStatusNone;
+#endif
+}
+
+void* Engine::acquire_retire_event() {
+#if defined(STRATA_GPU_METAL)
+    return nullptr;
+#else
+    if (!mirror_retire_ev_pool_.empty()) {
+        void* ev = mirror_retire_ev_pool_.back();
+        mirror_retire_ev_pool_.pop_back();
+        return ev;
+    }
+    cudaEvent_t ev = nullptr;
+    ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "the expert cache");
+    return ev;
+#endif
+}
+
+void Engine::release_retire_event(void*& ev) noexcept {
+    if (!ev) return;
+    void* const e = ev;
+    ev = nullptr;
+    try {
+        mirror_retire_ev_pool_.push_back(e);
+    } catch (...) {
+#if !defined(STRATA_GPU_METAL)
+        (void) cudaEventDestroy((cudaEvent_t) e);
+        (void) cudaGetLastError();
+#endif
+    }
+}
+
+void Engine::mirror_give_async(int il, int e) {
+#if defined(STRATA_GPU_METAL)
+    mirror_give(il, e);
+#else
+    // #1066 / #1512: never query/record st_ events or recycle a pinned mirror buffer while st_ is capturing.
+    if (st_is_capturing()) return;
+    if (mirror_of_.empty()) return;
+    const size_t idx = (size_t) il * (size_t) n_expert_ + (size_t) e;
+    uint8_t*& m = mirror_of_[idx];
+    const int c = layers_[(size_t) il].trade;
+    const bool pinned = mirror_pin_of_.empty() || mirror_pin_of_[idx];
+    if (!m || c < 0 || !pinned) {
+        m = nullptr;
+        if (!mirror_pin_of_.empty()) mirror_pin_of_[idx] = 0;
+        return;
+    }
+    uint8_t* const ptr = m;
+    m = nullptr;
+    if (!mirror_pin_of_.empty()) mirror_pin_of_[idx] = 0;
+    RetiringMirror r{};
+    r.trade = c;
+    r.ptr = ptr;
+    const auto record_if_busy = [&](void* stream, void*& ev_out, bool& wait_out) {
+        if (!stream) return;
+        const cudaError_t q = cudaStreamQuery(cs(stream));
+        if (q == cudaSuccess) return;
+        if (q != cudaErrorNotReady) ck(q, "the expert cache");
+        void* ev = acquire_retire_event();
+        const cudaError_t rec = cudaEventRecord((cudaEvent_t) ev, cs(stream));
+        if (rec != cudaSuccess) {
+            release_retire_event(ev);
+            ck(rec, "the expert cache");
+        }
+        ev_out = ev;
+        wait_out = true;
+    };
+    try {
+        record_if_busy(st_, r.ev_st, r.wait_st);
+        record_if_busy(up_, r.ev_up, r.wait_up);
+        record_if_busy(swap_st_, r.ev_swap, r.wait_swap);
+        if (!r.wait_st && !r.wait_up && !r.wait_swap) {
+            if ((size_t) c < mirror_spare_.size()) mirror_spare_[(size_t) c].push_back(ptr);
+            return;
+        }
+        mirror_retiring_.push_back(r);
+    } catch (...) {
+        release_retire_event(r.ev_st);
+        release_retire_event(r.ev_up);
+        release_retire_event(r.ev_swap);
+        m = ptr;
+        if (!mirror_pin_of_.empty()) mirror_pin_of_[idx] = 1;
+        throw;
+    }
+#endif
+}
+
+void Engine::reclaim_retiring_mirrors(int block_for_trade) {
+#if defined(STRATA_GPU_METAL)
+    (void) block_for_trade;
+#else
+    if (mirror_retiring_.empty()) return;
+    if (st_is_capturing()) return;
+    size_t write = 0;
+    for (size_t i = 0; i < mirror_retiring_.size(); ++i) {
+        RetiringMirror& r = mirror_retiring_[i];
+        const auto poll = [&](void*& ev, bool& wait) {
+            if (!wait) return;
+            const cudaError_t q = cudaEventQuery((cudaEvent_t) ev);
+            if (q == cudaSuccess) {
+                wait = false;
+                release_retire_event(ev);
+            } else if (q != cudaErrorNotReady) {
+                ck(q, "the expert cache");
+            }
+        };
+        poll(r.ev_st, r.wait_st);
+        poll(r.ev_up, r.wait_up);
+        poll(r.ev_swap, r.wait_swap);
+        if (!r.wait_st && !r.wait_up && !r.wait_swap) {
+            uint8_t* const ptr = r.ptr;
+            const int trade = r.trade;
+            r = RetiringMirror{};
+            if (ptr && trade >= 0 && (size_t) trade < mirror_spare_.size()) {
+                mirror_spare_[(size_t) trade].push_back(ptr);
+            }
+        } else {
+            if (write != i) {
+                mirror_retiring_[write] = r;
+                r = RetiringMirror{};
+            }
+            ++write;
+        }
+    }
+    mirror_retiring_.resize(write);
+
+    if (block_for_trade < 0 || (size_t) block_for_trade >= mirror_spare_.size() ||
+        !mirror_spare_[(size_t) block_for_trade].empty()) {
+        return;
+    }
+    for (size_t i = 0; i < mirror_retiring_.size(); ++i) {
+        if (mirror_retiring_[i].trade != block_for_trade) continue;
+        RetiringMirror r = mirror_retiring_[i];
+        mirror_retiring_.erase(mirror_retiring_.begin() + (std::ptrdiff_t) i);
+        const auto sync_ev = [&](void*& ev, bool& wait) {
+            if (!wait) return;
+            const cudaError_t err = cudaEventSynchronize((cudaEvent_t) ev);
+            wait = false;
+            release_retire_event(ev);
+            if (err != cudaSuccess) ck(err, "the expert cache");
+        };
+        try {
+            sync_ev(r.ev_st, r.wait_st);
+            sync_ev(r.ev_up, r.wait_up);
+            sync_ev(r.ev_swap, r.wait_swap);
+        } catch (...) {
+            release_retire_event(r.ev_st);
+            release_retire_event(r.ev_up);
+            release_retire_event(r.ev_swap);
+            throw;
+        }
+        if (r.ptr) mirror_spare_[(size_t) block_for_trade].push_back(r.ptr);
+        return;
+    }
+#endif
+}
+
+void Engine::drain_retiring_mirrors() noexcept {
+#if !defined(STRATA_GPU_METAL)
+    for (RetiringMirror& r : mirror_retiring_) {
+        if (r.wait_st && r.ev_st) (void) cudaEventSynchronize((cudaEvent_t) r.ev_st);
+        if (r.wait_up && r.ev_up) (void) cudaEventSynchronize((cudaEvent_t) r.ev_up);
+        if (r.wait_swap && r.ev_swap) (void) cudaEventSynchronize((cudaEvent_t) r.ev_swap);
+        release_retire_event(r.ev_st);
+        release_retire_event(r.ev_up);
+        release_retire_event(r.ev_swap);
+        if (r.ptr && r.trade >= 0 && (size_t) r.trade < mirror_spare_.size()) {
+            try {
+                mirror_spare_[(size_t) r.trade].push_back(r.ptr);
+            } catch (...) {
+            }
+        }
+    }
+    mirror_retiring_.clear();
+    (void) cudaGetLastError();
+#endif
 }
 
 // Queued on the main stream before what takes the VRAM slot.

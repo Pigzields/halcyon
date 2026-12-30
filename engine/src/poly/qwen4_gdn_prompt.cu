@@ -17,6 +17,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 
@@ -647,6 +648,69 @@ gdn_out_norm_kernel(const float* __restrict__ z, int z_stride, const float* __re
     }
 }
 
+
+constexpr int kNormWarpsVec = 8;
+
+__device__ __forceinline__ float2 gdn_bf16x2_to_f32x2(uint32_t packed) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    __nv_bfloat162 b2;
+    memcpy(&b2, &packed, sizeof(b2));
+    return __bfloat1622float2(b2);
+#else
+    return make_float2(__uint_as_float((packed & 0xffffu) << 16),
+                       __uint_as_float(packed & 0xffff0000u));
+#endif
+}
+
+template <int HV, bool SIGMOID_GATE>
+__global__ void __launch_bounds__(kNormWarpsVec * 32)
+gdn_out_norm_vec_kernel(const float* __restrict__ z, int z_stride, const float* __restrict__ gamma, float eps,
+                        const __nv_bfloat16* __restrict__ y, float* __restrict__ out) {
+    constexpr int kNormHeads = (HV + kNormWarpsVec - 1) / kNormWarpsVec;
+    const int64_t t = blockIdx.x;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int col0 = lane * 4;
+    const bool z_vec = ((z_stride & 3) == 0) && ((reinterpret_cast<uintptr_t>(z) & 15u) == 0u);
+    const bool out_vec = (reinterpret_cast<uintptr_t>(out) & 15u) == 0u;
+    const float4 gm = ((reinterpret_cast<uintptr_t>(gamma) & 15u) == 0u)
+                          ? __ldg(reinterpret_cast<const float4*>(gamma) + lane)
+                          : make_float4(gamma[col0 + 0], gamma[col0 + 1], gamma[col0 + 2], gamma[col0 + 3]);
+#pragma unroll
+    for (int i = 0; i < kNormHeads; ++i) {
+        const int head = warp + i * kNormWarpsVec;
+        if (head >= HV) break;
+        const size_t y_base = (size_t) t * HV * S + (size_t) head * S;
+        const size_t z_base = (size_t) t * z_stride + (size_t) head * S;
+        const uint2 yv = reinterpret_cast<const uint2*>(y + y_base)[lane];
+        const float2 yf0 = gdn_bf16x2_to_f32x2(yv.x);
+        const float2 yf1 = gdn_bf16x2_to_f32x2(yv.y);
+        float sp = yf0.x * yf0.x + yf0.y * yf0.y + yf1.x * yf1.x + yf1.y * yf1.y;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) sp += __shfl_xor_sync(0xffffffffu, sp, o);
+        const float inv = rsqrtf(sp * (1.0f / (float) S) + eps);
+        const float* zp = z + z_base;
+        const float4 zf = z_vec
+                              ? reinterpret_cast<const float4*>(zp)[lane]
+                              : make_float4(zp[col0 + 0], zp[col0 + 1], zp[col0 + 2], zp[col0 + 3]);
+        const float g0 = SIGMOID_GATE ? sigm_fast(zf.x) : (zf.x * sigm_fast(zf.x));
+        const float g1 = SIGMOID_GATE ? sigm_fast(zf.y) : (zf.y * sigm_fast(zf.y));
+        const float g2 = SIGMOID_GATE ? sigm_fast(zf.z) : (zf.z * sigm_fast(zf.z));
+        const float g3 = SIGMOID_GATE ? sigm_fast(zf.w) : (zf.w * sigm_fast(zf.w));
+        const float v0 = yf0.x * inv * gm.x * g0;
+        const float v1 = yf0.y * inv * gm.y * g1;
+        const float v2 = yf1.x * inv * gm.z * g2;
+        const float v3 = yf1.y * inv * gm.w * g3;
+        if (out_vec) {
+            reinterpret_cast<float4*>(out + y_base)[lane] = make_float4(v0, v1, v2, v3);
+        } else {
+            out[y_base + col0 + 0] = v0;
+            out[y_base + col0 + 1] = v1;
+            out[y_base + col0 + 2] = v2;
+            out[y_base + col0 + 3] = v3;
+        }
+    }
+}
+
 struct StripeCost {
     int width, resident;
     double one_ns, full_ns;
@@ -754,7 +818,17 @@ bool run_gdn_prompt(const float* qkv_in, int qkv_stride, const float* z_in, int 
     constexpr int C = conv_channels<HV>();
     gdn_conv_hist_kernel<HV><<<C / 128, 128, 0, s>>>(hist, qkv_in, qkv_stride, rows);
 
-    if (sigmoid_gate) {
+    static const bool gdn_vec_norm_on = [] {
+        const char* v = std::getenv("STRATA_POLY_GDN_VEC_NORM");
+        return !(v != nullptr && v[0] == '0');
+    }();
+    if (gdn_vec_norm_on && rows >= 256) {
+        if (sigmoid_gate) {
+            gdn_out_norm_vec_kernel<HV, true><<<(unsigned) rows, kNormWarpsVec * 32, 0, s>>>(z_in, z_stride, o_norm, eps, y, out);
+        } else {
+            gdn_out_norm_vec_kernel<HV, false><<<(unsigned) rows, kNormWarpsVec * 32, 0, s>>>(z_in, z_stride, o_norm, eps, y, out);
+        }
+    } else if (sigmoid_gate) {
         gdn_out_norm_kernel<HV, true><<<(unsigned) rows, kNormWarps * 32, 0, s>>>(z_in, z_stride, o_norm, eps, y, out);
     } else {
         gdn_out_norm_kernel<HV, false><<<(unsigned) rows, kNormWarps * 32, 0, s>>>(z_in, z_stride, o_norm, eps, y, out);

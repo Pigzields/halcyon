@@ -17,7 +17,12 @@ Personal fork of **[Skyrayss/halcyon](https://github.com/Skyrayss/halcyon)** (co
 3. **Partial-cache MTP host-IO & swap-accounting ports (`#1510` + `#1511`):**
    - Non-blocking 3-buffer dual-window `AsyncRank` mailbox (`mtp_host_io_policy.hpp`) + pinned `card_moe` / `d_use_` staging + partial-cache greedy `card_picks` unlock.
    - Deferred accepted-only speculative window expert-pick tracking (`swap_accept_accounting.hpp`) so rejected draft tail tokens don't trigger wasted expert swaps, plus draft-layer prefill scale alignment in `shrink_cache()` / `grow_cache()`.
-4. **Additional upstream cherry-picks & fixes:** `solo_df2_leviathan.hpp`, `demote_reclaim.hpp`, `#1526` `attend_batch` 16-byte alignment, and minor `conversations.hpp` / `terminal/serve/frontend.py` fixes.
+4. **Async mirror reclaim, clean shutdown & prefill/DF2 fixes (`#1512` + `#1527` + `#1553` + `#1498`):**
+   - `#1512`: Non-blocking event-guarded `mirror_give_async()` + pooled retirement events (`mirror_swap_policy.hpp`, `0 B` extra RAM) eliminating synchronous `up_` stalls on mirror recycle (preserving Halcyon's `mirror_pin_of_` table).
+   - `#1527`: `shutting_down_` teardown guard + `~AsyncRank()` worker join eliminating `SIGABRT` core dumps when stopping/switching models with a pending loan return.
+   - `#1553` (Part 2): Coalesced vectorized `gdn_out_norm_vec_kernel` (`rows >= 256`, `STRATA_POLY_GDN_VEC_NORM=0` rollback) across Qwen4's GDN layers (`65.4K` cold `NIAH_MV` prefill `2,449 tok/s`, `4/4`).
+   - `#1498` (Part 1): Removes dynamic `df2_ldg` hazards on `xq4`/`xd` in `dflash2_poly.cu`, fixes `poly_pdl_wait()` / `poly_pdl_trigger()` order, and adds the `"memory"` clobber in `poly_pdl.hpp`.
+5. **Additional upstream cherry-picks & fixes:** `solo_df2_leviathan.hpp`, `demote_reclaim.hpp`, `#1526` `attend_batch` 16-byte alignment, and minor `conversations.hpp` / `terminal/serve/frontend.py` fixes.
 
 ---
 
@@ -93,6 +98,7 @@ Standalone CPU unit tests for the ported policy headers (no GPU required):
 ```bash
 g++ -std=c++20 -O2 -Iengine/src/poly engine/src/poly/mtp_host_io_policy_test.cpp -o /tmp/t1 && /tmp/t1
 g++ -std=c++20 -O2 -Iengine/src/poly engine/src/poly/swap_accept_accounting_test.cpp -o /tmp/t2 && /tmp/t2
+g++ -std=c++20 -O2 -Iengine/src/poly engine/src/poly/mirror_swap_policy_test.cpp -o /tmp/t3 && /tmp/t3
 ```
 
 ---

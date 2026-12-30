@@ -18,6 +18,7 @@
 #include "cpu_experts.hpp"
 #include "host_res_alloc.hpp"
 #include "metal_balanced_budget.hpp"
+#include "mirror_swap_policy.hpp"
 #if defined(STRATA_GPU_METAL)
 #include "../../metal/src/poly/online_tune.hpp"
 #endif
@@ -1722,7 +1723,13 @@ protected:
     /// back from the card: given back, the copies held every 4,833-token read of Qwen3.6 UD-Q3_K_M on a 4090 2-3%
     /// under the default's.
     bool refills_mirror() const { return opt_.lock_experts; }
-    void mirror_give(int il, int e);          ///< the expert is on the card: its slot is a spare again
+    void mirror_give(int il, int e);          ///< the expert is on the card: its slot is a spare again (sync)
+    bool st_is_capturing() const noexcept;
+    void mirror_give_async(int il, int e);    ///< non-blocking event-guarded mirror retirement into mirror_retiring_
+    void reclaim_retiring_mirrors(int block_for_trade = -1);  ///< poll/reclaim retiring mirrors to mirror_spare_
+    void drain_retiring_mirrors() noexcept;   ///< wait on all retiring mirrors before mirror_blocks_ teardown/rebuild
+    void* acquire_retire_event();
+    void release_retire_event(void*& ev) noexcept;
     void mirror_keep(int il, int e, const uint8_t* vram);   ///< the expert leaves the card: its slot copied back
     GatherPiece* gather_slot();
     void vram_ahead(int j, int n, size_t part);
@@ -2027,7 +2034,19 @@ protected:
     std::vector<MirrorPiece> mirror_blocks_;        ///< the mirror's DDR5 memory (pinned + pageable)
     std::vector<uint8_t*> mirror_of_;               ///< per (layer, expert): its slot in the mirror, or null
     std::vector<uint8_t> mirror_pin_of_;            ///< per (layer, expert): 1 if slot is GPU-pinned for zero-copy DMA
+    struct RetiringMirror {
+        int trade = -1;
+        uint8_t* ptr = nullptr;
+        void* ev_st = nullptr;
+        void* ev_up = nullptr;
+        void* ev_swap = nullptr;
+        bool wait_st = false;
+        bool wait_up = false;
+        bool wait_swap = false;
+    };
     std::vector<std::vector<uint8_t*>> mirror_spare_;   ///< per trade class: free pinned slots
+    std::vector<RetiringMirror> mirror_retiring_;       ///< #1512 event-guarded mirrors pending recycle
+    std::vector<void*> mirror_retire_ev_pool_;          ///< pooled disable-timing CUDA events for retirement
     std::vector<size_t> mirror_stride_;             ///< per trade class: a slot's bytes
     bool mirror_registered_ = false;                ///< the pieces are cudaHostRegister()'s, not cudaMallocHost()'s
     // Options::lock_experts: lock_loop()'s thread, the experts asked of it (layer * n_expert + expert) and the copies
@@ -2836,6 +2855,8 @@ protected:
     std::unique_ptr<AsyncRank> async_rank_;
     int64_t async_rank_hits_ = 0;
     int64_t async_rank_misses_ = 0;
+    // #1527: set at top of ~Engine() so finish_async_loan_return() cannot restart swap workers during teardown.
+    std::atomic<bool> shutting_down_{false};
     void start_async_ranker();
     void stop_async_ranker();
     int async_rank_last_written_ = 0;
