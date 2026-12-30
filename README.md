@@ -1,3 +1,5 @@
+> **Fork note (`Pigzields/halcyon`, branch `cuda-8gb-tuned`):** Linux CUDA (`sm_86` / 8 GiB VRAM) patch stack on top of `Skyrayss/halcyon` `1416947` — adds a custom `IQ3_S` Tensor Core MoE prefill kernel (`moe_iq3s_tc`), ports upstream PolyStrata `#879`/`#963` non-finite (`NaN`) recovery, `#1510`/`#1511` partial-cache MTP fixes, `solo_df2_leviathan`, `demote_reclaim`, and `#1526`/`#1535` guards. Shared as-is. See **[CUDA_8GB_TUNED.md](CUDA_8GB_TUNED.md)** for English build instructions, benchmarks (up to 257K context), and launch flags.
+
 # Halcyon
 
 在 8G 显存、16G 内存的笔记本上跑 Qwen4-35B-A3B 的本地推理引擎。
