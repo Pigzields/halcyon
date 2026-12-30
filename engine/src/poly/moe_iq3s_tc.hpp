@@ -4,6 +4,7 @@
 // Fuses cached IQ3_S (type 21) gate + up + SwiGLU + clamp + Q8_1 (exact 0-ULP expf) and down projection:
 // moe_rows() uses run_gu / run_dn (place_ids store); cuda_moe_rows_agg() uses run_gu / run_dn_scatter
 // (fused weighted atomicAdd into tok_ids).
+// STRATA_POLY_CUDA_MOE_IQ4XS_TC=1 does the same for IQ4_XS (type 23); gate + up and down are taken by their own type.
 #pragma once
 
 #include <cstddef>
@@ -20,7 +21,9 @@ struct GroupDesc {
 struct Args {
     const uint8_t* slot0 = nullptr;       ///< lowest 16B-aligned cached expert base pointer
     const int64_t* slot_at = nullptr;     ///< device byte offsets [n_cached], each >= 0 and 16B-aligned
+    size_t stride = 0;                    ///< slot_at null: expert e at slot0 + e * stride (a staging round); % 16 == 0
     const int32_t* bounds = nullptr;      ///< device row bounds [n_cached + 1]
+    bool bound_pairs = false;             ///< bounds is [n_cached][2]: each expert's first row and the one past its last, in any order
     const int32_t* tok_ids = nullptr;     ///< device token indices [rc] indexing xq rows [0, q_rows) (and out in run_dn_scatter)
     const int32_t* place_ids = nullptr;   ///< device output row indices [rc] scattering out rows (run_dn)
     const float* row_w = nullptr;         ///< device router weights [rc] for run_dn_scatter
@@ -29,8 +32,8 @@ struct Args {
     float* out = nullptr;                 ///< device FP32 down outputs (scattered via place_ids or atomicAdd via tok_ids)
     void* scratch = nullptr;              ///< device scratch for GroupDesc table (>= required_scratch_bytes)
     size_t scratch_bytes = 0;             ///< capacity of scratch in bytes
-    size_t gu_bytes = 0;                  ///< bytes of one gate (or up) matrix: n_ff * (n_embd / 256) * 110
-    size_t d_bytes = 0;                   ///< bytes of one down matrix: n_embd * (n_ff / 256) * 110
+    size_t gu_bytes = 0;                  ///< bytes of one gate (or up) matrix: n_ff * (n_embd / 256) * 110 (IQ4_XS: 136)
+    size_t d_bytes = 0;                   ///< bytes of one down matrix: n_embd * (n_ff / 256) * 110 (IQ4_XS: 136)
     size_t down_off = 0;                  ///< byte offset of down matrix inside expert slot (L.gu2(), must be % 16 == 0)
     int n_cached = 0;                     ///< number of cached experts
     int rc = 0;                           ///< total routed rows belonging to cached experts
@@ -38,14 +41,17 @@ struct Args {
     int acc_rows = 0;                     ///< row count of out for run_dn_scatter
     int n_embd = 0;                       ///< hidden width (multiple of 256)
     int n_ff = 0;                         ///< expert intermediate width (multiple of 256)
-    int gu_type = -1;                     ///< ggml type of gate (must be 21 = IQ3_S for run_gu/run)
-    int u_type = -1;                      ///< ggml type of up (must be 21 = IQ3_S for run_gu/run)
-    int d_type = -1;                      ///< ggml type of down (must be 21 = IQ3_S for run_dn/run)
+    int gu_type = -1;                     ///< ggml type of gate (21 = IQ3_S or 23 = IQ4_XS for run_gu/run)
+    int u_type = -1;                      ///< ggml type of up (21 = IQ3_S or 23 = IQ4_XS for run_gu/run)
+    int d_type = -1;                      ///< ggml type of down (21 = IQ3_S or 23 = IQ4_XS for run_dn/run)
     float clamp_limit = 0.0f;             ///< SwiGLU clamp limit (+inf for unclamped)
 };
 
 /// True when STRATA_POLY_CUDA_MOE_IQ3S_TC is enabled ("1", "true", "on", case-insensitive; default false).
 bool enabled() noexcept;
+
+/// True when the format's switch is on: 21 (IQ3_S) or 23 (IQ4_XS).
+bool takes(int ggml_type) noexcept;
 
 /// Test override: -1 = read env, 0 = force OFF, 1 = force ON.
 void set_override(int mode) noexcept;

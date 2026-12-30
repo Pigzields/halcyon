@@ -44,8 +44,9 @@ namespace k = strata::kernels;
 namespace p = strata::poly;
 namespace tc = strata::poly::moe_iq3s_tc;
 
-constexpr int kTypeIq3s = 21;
-constexpr size_t kIq3sBlkBytes = 110;
+// the format under test: main() runs every check for IQ3_S (21, 110 bytes), then IQ4_XS (23, 136 bytes)
+int kTypeIq3s = 21;
+size_t kIq3sBlkBytes = 110;
 
 struct __align__(2) TestIq3sBlk {
     uint16_t d;
@@ -54,7 +55,7 @@ struct __align__(2) TestIq3sBlk {
     uint8_t signs[32];
     uint8_t scales[4];
 };
-static_assert(sizeof(TestIq3sBlk) == kIq3sBlkBytes, "TestIq3sBlk size");
+static_assert(sizeof(TestIq3sBlk) == 110, "TestIq3sBlk size");
 
 uint16_t f32_to_f16(float f) {
     __half h = __float2half(f);
@@ -66,6 +67,15 @@ uint16_t f32_to_f16(float f) {
 void fill_iq3s(uint8_t* dst, size_t n_blk, std::mt19937& rng) {
     std::uniform_int_distribution<uint32_t> bd(0, 255);
     std::uniform_real_distribution<float> dd(0.002f, 0.04f);
+    if (kTypeIq3s == 23) {   // d, then random scales and codes
+        for (size_t i = 0; i < n_blk; ++i) {
+            uint8_t* b = dst + i * kIq3sBlkBytes;
+            const uint16_t d = f32_to_f16((i % 97 == 0) ? 0.0f : dd(rng));
+            std::memcpy(b, &d, 2);
+            for (size_t j = 2; j < kIq3sBlkBytes; ++j) b[j] = static_cast<uint8_t>(bd(rng));
+        }
+        return;
+    }
     for (size_t i = 0; i < n_blk; ++i) {
         TestIq3sBlk b;
         b.d = f32_to_f16((i % 97 == 0) ? 0.0f : dd(rng));
@@ -149,7 +159,8 @@ void run_ref_by_class(const uint8_t* d_slot0, const int64_t* d_slot_at, const st
 }
 
 void test_parity_shape(int n_embd, int n_ff, float limit, const char* label,
-                       const std::vector<int>& cn_cases_in = {0, 1, 7, 8, 16, 31, 32, 0, 33, 63, 64, 65, 127, 128, 195, 0}) {
+                       const std::vector<int>& cn_cases_in = {0, 1, 7, 8, 16, 31, 32, 0, 33, 63, 64, 65, 127, 128, 195, 0},
+                       bool strided = false) {   // strided: experts one behind the other, addressed by Args::stride
     // cn cases covering empty, partial, boundary, multi-tile, and >128 experts.
     const std::vector<int> cn_cases = cn_cases_in;
     const int n_cached = static_cast<int>(cn_cases.size());
@@ -169,7 +180,7 @@ void test_parity_shape(int n_embd, int n_ff, float limit, const char* label,
     std::mt19937 rng(20261225u + static_cast<uint32_t>(n_embd) + static_cast<uint32_t>(std::isfinite(limit)));
     std::vector<int> perm(n_slots);
     std::iota(perm.begin(), perm.end(), 0);
-    std::shuffle(perm.begin(), perm.end(), rng);
+    if (!strided) std::shuffle(perm.begin(), perm.end(), rng);
     std::vector<int64_t> slot_at(n_cached);
     for (int g = 0; g < n_cached; ++g) slot_at[g] = static_cast<int64_t>(perm[g]) * static_cast<int64_t>(slot_stride);
 
@@ -231,8 +242,18 @@ void test_parity_shape(int n_embd, int n_ff, float limit, const char* label,
     tc::set_override(1);
     tc::Args args{};
     args.slot0 = d_slots;
-    args.slot_at = d_slot_at;
+    args.slot_at = strided ? nullptr : d_slot_at;
+    args.stride = strided ? slot_stride : 0;
     args.bounds = d_bounds;
+    int32_t* d_pairs = nullptr;
+    if (strided) {   // and their rows by pairs
+        std::vector<int32_t> pr(2 * static_cast<size_t>(n_cached));
+        for (int g = 0; g < n_cached; ++g) pr[2 * g] = bounds[g], pr[2 * g + 1] = bounds[g + 1];
+        CK(cudaMalloc(&d_pairs, pr.size() * sizeof(int32_t)));
+        CK(cudaMemcpy(d_pairs, pr.data(), pr.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+        args.bounds = d_pairs;
+        args.bound_pairs = true;
+    }
     args.tok_ids = d_tok;
     args.place_ids = d_place;
     args.xq = d_xq;
@@ -334,7 +355,7 @@ void test_parity_shape(int n_embd, int n_ff, float limit, const char* label,
     std::vector<int32_t> bounds_mut(n_cached + 1, 0);
     for (int g = 0; g < n_cached; ++g) bounds_mut[g + 1] = bounds_mut[g] + cn_mut[g];
     std::vector<int64_t> slot_at_mut = slot_at;
-    std::rotate(slot_at_mut.begin(), slot_at_mut.begin() + 1, slot_at_mut.end());
+    if (!strided) std::rotate(slot_at_mut.begin(), slot_at_mut.begin() + 1, slot_at_mut.end());
     std::vector<int32_t> tok_mut = tok_ids;
     for (int i = 0; i < rc; ++i) tok_mut[i] = static_cast<int32_t>((tok_mut[i] + 37) % q_rows);
     std::vector<int32_t> place_mut = place_ids;
@@ -344,6 +365,9 @@ void test_parity_shape(int n_embd, int n_ff, float limit, const char* label,
     CK(cudaMemcpyAsync(d_slot_at, slot_at_mut.data(), slot_at_mut.size() * sizeof(int64_t), cudaMemcpyHostToDevice, stream));
     CK(cudaMemcpyAsync(d_tok, tok_mut.data(), tok_mut.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
     CK(cudaMemcpyAsync(d_place, place_mut.data(), place_mut.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    std::vector<int32_t> pr_mut(2 * static_cast<size_t>(n_cached));
+    for (int g = 0; g < n_cached; ++g) pr_mut[2 * g] = bounds_mut[g], pr_mut[2 * g + 1] = bounds_mut[g + 1];
+    if (strided) CK(cudaMemcpyAsync(d_pairs, pr_mut.data(), pr_mut.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
     CK(cudaMemsetAsync(d_hq_ref, 0xA5, hq_bytes, stream));
     CK(cudaMemsetAsync(d_out_ref, 0, out_bytes, stream));
     run_ref_by_class(d_slots, d_slot_at, bounds_mut, d_bounds, d_tok, d_place,
@@ -760,7 +784,7 @@ void test_negative_guards() {
 
 void run_bench() {
     constexpr int n_exp = 256;
-    constexpr int n_tok = 1024;
+    const int n_tok = std::getenv("BENCH_TOK") ? std::atoi(std::getenv("BENCH_TOK")) : 1024;
     constexpr int n_used = 8;
     constexpr int n_embd = 2048;
     constexpr int n_ff = 512;
@@ -896,6 +920,10 @@ void run_bench() {
         if (!tc::run(args, stream)) std::exit(1);
     }, 5, 20);
 
+    // the parts: gate + up + swiglu, then down
+    const float tc_gu = bench_fn([&] { if (!tc::run_gu(args, stream, true)) std::exit(1); }, 5, 20);
+    const float tc_dn = bench_fn([&] { if (!tc::run_dn(args, stream, false)) std::exit(1); }, 5, 20);
+    std::printf("[BENCH] parts: gu=%.1f us dn=%.1f us\n", tc_gu, tc_dn);
     std::printf("[BENCH] E=%d n_tok=%d rc=%d zipf(<=32:%d 33..128:%d >128:%d) ref_i8m=%.1f us | moe_iq3s_tc=%.1f us | speedup=%.2fx\n",
                 n_exp, n_tok, rc, cls_cnt[0], cls_cnt[1], cls_cnt[2], ref_us, tc_us, ref_us / tc_us);
 
@@ -937,9 +965,14 @@ int main(int argc, char** argv) {
     CK(cudaGetDeviceProperties(&prop, 0));
     std::printf("Device: %s (SM %d%d, %d SMs)\n", prop.name, prop.major, prop.minor, prop.multiProcessorCount);
 
+    for (const int type : {21, 23}) {
+    kTypeIq3s = type;
+    kIq3sBlkBytes = type == 23 ? 136 : 110;
+    std::printf("--- type %d\n", type);
     test_negative_guards();
     test_parity_shape(2048, 512, 7.0f, "qwen4_lim7");
     test_parity_shape(2048, 512, std::numeric_limits<float>::infinity(), "qwen4_inf");
+    test_parity_shape(2048, 512, 7.0f, "qwen4_strided", {0, 1, 7, 8, 16, 31, 32, 0, 33, 63, 64, 65, 127, 128, 195, 0}, true);
     test_parity_shape(512, 256, 7.0f, "general_512x256_lim7");
     test_parity_shape(256, 768, 7.0f, "general_256x768_lim7");
     test_parity_independent_gu(2048, 512, 7.0f, "indep_gu_qwen4_dt18");
@@ -958,6 +991,7 @@ int main(int argc, char** argv) {
     }
     tc::set_override(-1);
     if (do_bench) run_bench();
+    }
     tc::set_override(-1);
 
     std::printf("ALL PASS\n");
