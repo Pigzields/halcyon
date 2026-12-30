@@ -16498,12 +16498,13 @@ void Engine::build_mirror() {
             // ADD spare slots on top of the full pinned set (do not drop any cold expert): the mirror grows to
             // cold experts + spare, so every cold expert stays in RAM and the card still has slots to shed into.
             size_t add = 0;
-            while (spare_now < target && add < cands.size()) {
-                spares[cands[add % cands.size()].c] += 1;
-                spare_now += cands[add % cands.size()].bytes;
+            // count_total() would reset spares[] to the swap minimum: add to total here, and stay under the cap
+            while (spare_now < target && add < cands.size() && (!cap_bytes || total + cands[add].bytes <= cap_bytes)) {
+                spares[cands[add].c] += 1;
+                spare_now += cands[add].bytes;
+                total += cands[add].bytes;
                 ++add;
             }
-            count_total();
             std::fprintf(stderr, "strata-poly: mirror spare: %zu of %zu cold experts pinned, %zu slots left spare "
                                  "(%.2f GiB) for the experts the card sheds later\n",
                          cold_now, cold_now, add, (double) spare_now / (double) (size_t(1) << 30));
