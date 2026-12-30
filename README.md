@@ -12,12 +12,24 @@ Personal fork of **[Skyrayss/halcyon](https://github.com/Skyrayss/halcyon)** (co
 
 ## What's added on top of `Skyrayss/halcyon` (`1416947`)
 
-1. **Custom SM86 `IQ3_S` Tensor Core MoE prefill kernel (`moe_iq3s_tc.{cu,hpp}`):** Accelerates `IQ3_S` / `Q3_K` routed MoE prefill on Ampere (`2,300–2,900 tok/s` cold prefill on an 8 GiB 3070 Ti), with standalone test `moe_iq3s_tc_test.cu`.
+1. **Custom SM80+ `IQ3_S` Tensor Core MoE prefill kernel (`moe_iq3s_tc.{cu,hpp}`):** Opt-in (`STRATA_POLY_CUDA_MOE_IQ3S_TC=1`) fused gate/up/SwiGLU/Q8_1 + down Tensor Core prefill kernel specifically for **`IQ3_S` (ggml type 21)** routed experts — accelerates `Swift-Qwen4-35B-A3B-Uncensored-Heretic-GSQ-RCO-IQ3_S` (`91` `IQ3_S` expert tensors -> `2,903 tok/s` cold prefill at 57K on an 8 GiB 3070 Ti) and cleanly no-ops on non-`IQ3_S` checkpoints (`Q3_K`, `Q4_K_M`). Includes standalone test `moe_iq3s_tc_test.cu`.
 2. **Non-finite (`NaN`) logit guard & `#879`/`#963` recovery (`nonfinite_error.hpp`, `sampler.hpp`, `draft_head_screen.cu`, `engine.cpp`, `main.cpp`):** Prevents silent uniform-ID `0..19` ASCII garbage degeneration (`PolyStrata #734` Mode B) by throwing `NonFiniteLogitsError`, dropping poisoned KV/prefix state, and letting `serve/server.py` transparently retry once on token 0 (or return HTTP `503` on double `NaN`). Also adds `#963`'s `v - m > -20.0f` fix in `likeliest_kernel` and `#1535`'s `isfinite` guards in Q8/Q4/NVFP4 KV store kernels (`kernels.cu`, `qwen4.cu`).
 3. **Partial-cache MTP host-IO & swap-accounting ports (`#1510` + `#1511`):**
    - Non-blocking 3-buffer dual-window `AsyncRank` mailbox (`mtp_host_io_policy.hpp`) + pinned `card_moe` / `d_use_` staging + partial-cache greedy `card_picks` unlock.
    - Deferred accepted-only speculative window expert-pick tracking (`swap_accept_accounting.hpp`) so rejected draft tail tokens don't trigger wasted expert swaps, plus draft-layer prefill scale alignment in `shrink_cache()` / `grow_cache()`.
 4. **Additional upstream cherry-picks & fixes:** `solo_df2_leviathan.hpp`, `demote_reclaim.hpp`, `#1526` `attend_batch` 16-byte alignment, and minor `conversations.hpp` / `terminal/serve/frontend.py` fixes.
+
+---
+
+## My current 3-model setup (8 GiB VRAM + 32 GiB RAM)
+
+All three models share the same `strata-poly` binary and speculative drafter:
+
+1. **`Swift-Qwen4-35B-A3B-GSQ-RCO-Q3_K`** — daily coding & general use (`Q3_K`/`Q2_K` routed experts; verified up to 257K context; does not use `moe_iq3s_tc`).
+2. **`Qwen4-35B-A3B-Coding-PQEP50-v3-Q4_K_M`** — fast coding (50%-pruned `Q4_K`/`Q6_K` routed experts; `38.1%` GPU residency; does not use `moe_iq3s_tc`).
+3. **`Swift-Qwen4-35B-A3B-Uncensored-Heretic-GSQ-RCO-IQ3_S`** — uncensored general use (`91` `IQ3_S` routed expert tensors, accelerated by `moe_iq3s_tc`).
+
+- **Shared speculative drafter:** `DBlaze-FT` (`DFlash2` Q4_0, 5 layers, block=8, `screen2` head) + Leviathan exact rejection sampling.
 
 ---
 
@@ -74,8 +86,10 @@ g++ -std=c++20 -O2 -Iengine/src/poly engine/src/poly/swap_accept_accounting_test
 ## Launch flags (8 GiB VRAM + 32 GiB RAM)
 
 ```bash
+# STRATA_POLY_CUDA_MOE_IQ3S_TC=1 accelerates IQ3_S checkpoints (e.g. Swift Uncensored); no-ops on Q3_K/Q4_K_M
 STRATA_POLY_WIDE_MMA=1 \
 STRATA_POLY_OUTPUT_UVA=1 \
+STRATA_POLY_CUDA_MOE_IQ3S_TC=1 \
 ./build/strata-poly --serve \
   --model /path/to/Swift-Qwen4-35B-A3B-GSQ-RCO-Q3_K-00001-of-00002.gguf \
   --max-context 262144 \
