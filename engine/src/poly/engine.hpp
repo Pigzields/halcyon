@@ -25,6 +25,7 @@
 #include "cpu_experts_sme.hpp"
 #endif
 #include "poly_tree.hpp"
+#include "swap_accept_accounting.hpp"
 #include "strata/poly/kernels.hpp"
 #include "strata/poly/vram_budget.hpp"
 
@@ -1020,6 +1021,8 @@ protected:
     /// model's output for the token before pos(); the second is this step's to leave and the next step's to read.
     /// The engine's own runs the draft block.
     virtual void draft_step(int32_t token, int i);
+    /// True when draft_step() guards its host staging buffers with ev_hr_ on non-Metal backends.
+    virtual bool draft_guards_hr() const noexcept { return false; }
     /// After draft_step(): the guess and its probability into *out (mapped host memory) on the stream, true where the
     /// architecture picks them itself (and draft_step() left logits_ alone); false: likeliest() over logits_.
     virtual bool pick_guess(Likeliest* out) { (void) out; return false; }
@@ -2450,6 +2453,17 @@ protected:
     const int32_t* step_ids_ = nullptr;
     void** d_slots_ = nullptr;                    ///< every layer's L.slot on the card, n_expert_ a layer (moe_card())
     std::vector<void*> h_slots_;                  ///< what d_slots_ holds
+    void** h_slots_pin_ = nullptr;                ///< pinned host staging for d_slots_ H2D (non-Metal)
+    size_t h_slots_pin_cap_ = 0;
+    void** h_zslots_pin_ = nullptr;               ///< pinned host staging for d_zslots_ H2D (non-Metal)
+    size_t h_zslots_pin_cap_ = 0;
+    void** h_far_pin_ = nullptr;                  ///< pinned host staging for d_far_ H2D (non-Metal)
+    size_t h_far_pin_cap_ = 0;
+    int32_t* h_use_pin_ = nullptr;                ///< pinned host destination for d_use_ D2H (non-Metal)
+    size_t h_use_pin_cap_ = 0;
+    void* ev_slots_h2d_ = nullptr;                ///< marks card's last read of pinned slot tables
+    bool ev_slots_h2d_pending_ = false;
+    int32_t* use_d2h_buf(size_t count);
     // card_far_: with most experts cached, a few tokens route on the card even so (card_moe()), and a call's experts
     // the card lacks are copied from their mirror slots into the staging buffer by the card first (moe_card())
     bool card_far_ = false;
@@ -2460,6 +2474,21 @@ protected:
     int* d_nfetch_ = nullptr;
     int32_t* d_use_ = nullptr;                    ///< per (layer, expert): picks of calls routed on the card
     std::vector<int32_t> h_use_;
+    int32_t* d_win_ids_ = nullptr;                ///< per (layer, row, slot): deferred speculative window picks
+    int win_ids_max_rows_ = 0;
+    size_t win_ids_stride_ = 0;
+    size_t win_ids_bytes_ = 0;
+    bool win_deferred_gpu_ = false;
+    bool keep_replaying_ = false;
+    bool in_halves_ = false;
+    std::vector<WinHostPick> h_win_picks_;
+    int last_kept_tokens_ = 0;
+    DraftPrefillScale compute_engine_draft_prefill_scale() const noexcept;
+    bool defer_gpu_window_picks(int n) const noexcept;
+    void reset_win_deferred_picks();
+    void record_host_moe_pick(int il, int row, size_t e);
+    void record_card_moe_picks(int il, int n, int rr);
+    bool flush_win_deferred_picks(int n, const PolyCommitPath* path);
     bool card_routes() const { return all_cached() || card_far_; }
     // The doorbell (bells()): a token routed on the card with experts outside VRAM.  moe_card() rings h_bell_ with the
     // ones the card lacks and multiplies the others, their misses reading zero_slot_ (d_zslots_); the host's threads
@@ -2809,7 +2838,12 @@ protected:
     int64_t async_rank_misses_ = 0;
     void start_async_ranker();
     void stop_async_ranker();
-    void kick_async_rank(int predicted_written);
+    int async_rank_last_written_ = 0;
+    void kick_async_rank(int predicted_written, int alt_written = 0);
+    bool draft_has_moe() const noexcept;
+    bool needs_fold_use() const noexcept;
+    bool queue_fold_use();
+    void finish_fold_use(bool queued);
     bool take_async_rank(int written, int n_free, std::vector<SwapPair>& out);
     void rank_swaps_fast(const std::vector<float>& recent, const std::vector<uint8_t>& resident,
                          const std::vector<uint8_t>& coming, int n_free, std::vector<SwapPair>& out);

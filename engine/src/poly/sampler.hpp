@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <climits>
+#include "nonfinite_error.hpp"
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -306,7 +307,8 @@ private:
             cand_.reserve((size_t) sn);
             for (int i = 0; i < sn; ++i) {
                 const int32_t id = si[i];
-                if (id < 0 || id >= n_vocab || !std::isfinite(sv[i])) continue;
+                if (id < 0 || id >= n_vocab) continue;
+                if (!std::isfinite(sv[i])) throw NonFiniteLogitsError("non-finite sparse logit");
                 if (grammar_mask != nullptr) {
                     const uint32_t gw = static_cast<uint32_t>(grammar_mask[id >> 5]);
                     if (((gw >> (id & 31)) & 1u) == 0u) continue;
@@ -333,6 +335,8 @@ private:
         if (grammar_mask == nullptr) {
             if (s.temperature <= 0.f) {
                 greedy_tok = (int32_t) most_likely(logits, n_vocab);
+                if (n_vocab > 0 && !std::isfinite(logits[greedy_tok]))
+                    throw NonFiniteLogitsError("non-finite greedy logit");
                 return false;
             }
 
@@ -341,10 +345,16 @@ private:
             const size_t k = s.top_k > 0 ? std::min((size_t) s.top_k, (size_t) n_vocab) : (size_t) n_vocab;
             cand_.resize(k);
             if (k == (size_t) n_vocab) {
-                for (int i = 0; i < n_vocab; ++i) cand_[(size_t) i] = {logits[i], i};
+                for (int i = 0; i < n_vocab; ++i) {
+                    if (std::isnan(logits[i])) throw NonFiniteLogitsError("non-finite logit");
+                    cand_[(size_t) i] = {logits[i], i};
+                }
                 std::sort(cand_.begin(), cand_.end(), by_logit);
             } else {
-                for (int i = 0; i < (int) k; ++i) cand_[(size_t) i] = {logits[i], i};
+                for (int i = 0; i < (int) k; ++i) {
+                    if (std::isnan(logits[i])) throw NonFiniteLogitsError("non-finite logit in top_k seed");
+                    cand_[(size_t) i] = {logits[i], i};
+                }
                 std::make_heap(cand_.begin(), cand_.end(), by_logit);
                 float worst = cand_.front().logit;
                 int i = (int) k;
@@ -433,6 +443,8 @@ private:
                     }
                 }
                 greedy_tok = (best_id >= 0) ? best_id : (first_allowed >= 0 ? first_allowed : 0);
+                if (n_vocab > 0 && !std::isfinite(logits[greedy_tok]))
+                    throw NonFiniteLogitsError("non-finite grammar greedy logit");
                 return false;
             }
 
@@ -537,6 +549,8 @@ private:
             }
         }
         sparse_ready:
+        if (cand_.empty() || !std::isfinite(cand_[0].logit))
+            throw NonFiniteLogitsError("non-finite top candidate logit");
 
         if (s.top_p < 1.f) {
             softmax();
@@ -599,9 +613,7 @@ private:
             for (size_t i = 0; i < cand_.size(); ++i) sum += p_[i] = std::exp((double) (cand_[i].logit - mx));
         }
         if (!(sum > 0.0) || !std::isfinite(sum)) {
-            const double u = 1.0 / (double) cand_.size();
-            for (double& p : p_) p = u;
-            return;
+            throw NonFiniteLogitsError("non-finite softmax distribution");
         }
         for (double& p : p_) p /= sum;
     }

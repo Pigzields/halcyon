@@ -1844,13 +1844,13 @@ struct ScreenLikeliest {
     int32_t token;
     float prob;
 };
-__global__ void screen_pack_likeliest_kernel(const int32_t* __restrict__ tok, ScreenLikeliest* __restrict__ out,
-                                             int ncols) {
+__global__ void screen_pack_likeliest_kernel(const float* __restrict__ val, const int32_t* __restrict__ tok,
+                                             ScreenLikeliest* __restrict__ out, int ncols) {
     pdl_wait();
     const int i = (int) threadIdx.x;
     if (i < ncols) {
         out[i].token = tok[i] >= 0 ? tok[i] : 0;
-        out[i].prob = 1.0f;
+        out[i].prob = isfinite(val[i]) ? 1.0f : 0.0f;
     }
     pdl_trigger();
 }
@@ -1862,7 +1862,7 @@ void draft_head_screen_pick_likeliest(const void* screen, const void* head_src, 
     draft_head_screen_topk(screen, head_src, src_type, x_q8_1, x_f32, n_in, n_rows, ncols, 1, 1.0f, nullptr, scratch,
                            tmp_val, tmp_tok, stream);
     launch_pdl(screen_pack_likeliest_kernel, dim3(1), dim3(32), 0, static_cast<cudaStream_t>(stream),
-               tmp_tok, static_cast<ScreenLikeliest*>(out_likeliest), ncols);
+               tmp_val, tmp_tok, static_cast<ScreenLikeliest*>(out_likeliest), ncols);
     check_screen_err("pack_likeliest");
 }
 

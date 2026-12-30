@@ -925,24 +925,25 @@ public:
             out.marks.push_back({m->pos, m->state});
         }
 
-        // Fast zero-copy path: retain existing immutable s.rows blobs if they contiguously cover [0..at).
-        // Spill::ReadPin is deferred to the background writer thread so cold blobs never fault on the main thread.
+        // Fast zero-copy path: retain existing immutable s.rows blobs ONLY when every blob matches exact
+        // `per`-row layer-major chunk boundaries (save_rows/load_rows use r.count as the per-layer stride,
+        // so mismatched chunk counts or partial slices scramble multi-layer KV on disk hydration).
         int64_t covered = 0;
         out.row_slices.reserve(s.rows.size());
         for (const Rows& r : s.rows) {
             if (covered >= at) break;
-            if (!r.blob || r.keep <= 0 || r.first != covered) {
+            const int64_t expected_m = std::min(per, at - covered);
+            if (!r.blob || r.keep <= 0 || r.first != covered || r.count != expected_m || r.keep < expected_m) {
                 covered = -1;
                 break;
             }
-            const int64_t take = std::min(r.keep, at - covered);
-            const size_t bytes = (size_t) take * row;
-            if (r.blob->bytes() < bytes) {
+            const size_t bytes = (size_t) expected_m * row;
+            if (r.blob->bytes() != bytes) {
                 covered = -1;
                 break;
             }
             out.row_slices.push_back({r.blob, 0, bytes});
-            covered += take;
+            covered += expected_m;
         }
         if (covered == at) return true;
 

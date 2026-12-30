@@ -4,6 +4,7 @@
 #include "strata/poly/kernels.hpp"
 #include "bell.cuh"
 #include "bell_limits.hpp"
+#include "swap_accept_accounting.hpp"
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
 #ifdef STRATA_POLY_GDN_MMA
@@ -940,10 +941,42 @@ __device__ __forceinline__ float kv_q8_finite_f32(uint16_t h) {
     return __half2float(kv_q8_finite_half(h));
 }
 __device__ __forceinline__ int8_t kv_q8_quant_rint(float v, float id) {
-    if (isnan(v)) return 0;
+    if (!isfinite(v)) return 0;
     float q = rintf(v * id);
     q = fminf(fmaxf(q, -127.0f), 127.0f);
     return (int8_t) q;
+}
+__device__ __forceinline__ void kv_q4_block_scale(const float* xr, float& d_out, float& id_out) {
+    float amax = 0.0f, mval = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 32; ++j) {
+        const float v = xr[j];
+        if (!isfinite(v)) continue;
+        const float a = fabsf(v);
+        if (a > amax || (a == amax && v > mval)) {
+            amax = a;
+            mval = v;
+        }
+    }
+    float d = mval / -8.0f;
+    float id = 0.0f;
+    if (!isfinite(d)) {
+        d = 0.0f;
+    } else {
+        if (fabsf(d) > 65504.0f) d = d > 0.0f ? 65504.0f : -65504.0f;
+        if (d != 0.0f) {
+            const float inv = 1.0f / d;
+            if (isfinite(inv)) id = inv;
+            else d = 0.0f;
+        }
+    }
+    d_out = d;
+    id_out = id;
+}
+__device__ __forceinline__ uint8_t kv_q4_nibble(float v, float id) {
+    if (!isfinite(v)) return 8u;
+    const float s = fminf(fmaxf(v * id + 8.5f, 0.0f), 15.0f);
+    return (uint8_t) __float2int_rz(s);
 }
 __device__ __forceinline__ int8_t kv_q8_quant_round(float v, float id) {
     if (isnan(v)) return 0;
@@ -962,7 +995,10 @@ __global__ void store_q8_kernel(const float* __restrict__ x, int8_t* __restrict_
     const float* xr = x + (size_t) row * n + blk * 32;
     float amax = 0.f;
 #pragma unroll
-    for (int j = 0; j < 32; ++j) amax = fmaxf(amax, fabsf(xr[j]));
+    for (int j = 0; j < 32; ++j) {
+        const float v = xr[j];
+        if (isfinite(v)) amax = fmaxf(amax, fabsf(v));
+    }
     const float d = kv_q8_clamp_scale(amax);
     const float id = d > 0.f ? 1.0f / d : 0.0f;
     scales[(size_t) row * (rs / 32) + blk] = __float2half(d);
@@ -978,18 +1014,8 @@ __global__ void store_q4_kernel(const float* __restrict__ x, block_q4_0* __restr
     if (gb >= nb * rows) return;
     const int row = gb / nb, blk = gb % nb;
     const float* xr = x + (size_t) row * n + blk * 32;
-    float amax = 0.f, mval = 0.f;
-#pragma unroll
-    for (int j = 0; j < 32; ++j) {
-        const float v = xr[j];
-        const float a = fabsf(v);
-        if (a > amax || (a == amax && v > mval)) {
-            amax = a;
-            mval = v;
-        }
-    }
-    const float d = mval / -8.0f;
-    const float id = d != 0.f ? 1.0f / d : 0.0f;
+    float d = 0.0f, id = 0.0f;
+    kv_q4_block_scale(xr, d, id);
     block_q4_0& b = out[(size_t) row * nb + blk];
     // Write block_q4_0::d via a 2-byte aligned uint16_t* store (sizeof(block_q4_0) == 18 is always even and
     // device buffers are >= 256-byte aligned). Avoids CUDA 12.4 ptxas miscompiling packed U8 stores of half bits
@@ -999,12 +1025,8 @@ __global__ void store_q4_kernel(const float* __restrict__ x, block_q4_0* __restr
         d_bits;
 #pragma unroll
     for (int j = 0; j < 16; ++j) {
-        const float x0 = xr[j] * id + 8.5f;
-        const float x1 = xr[j + 16] * id + 8.5f;
-        const int q0 = __float2int_rz(x0);
-        const int q1 = __float2int_rz(x1);
-        const uint8_t c0 = (uint8_t) (q0 < 0 ? 0 : (q0 > 15 ? 15 : q0));
-        const uint8_t c1 = (uint8_t) (q1 < 0 ? 0 : (q1 > 15 ? 15 : q1));
+        const uint8_t c0 = kv_q4_nibble(xr[j], id);
+        const uint8_t c1 = kv_q4_nibble(xr[j + 16], id);
         b.qs[j] = (uint8_t) (c0 | (c1 << 4));
     }
 }
@@ -1017,30 +1039,16 @@ __global__ void store_q4_at_kernel(const float* __restrict__ x, block_q4_0* __re
     const int trow = gb / nb, blk = gb % nb;
     const long long row = ring > 0 ? (*at + trow) % ring : *at + trow;
     const float* xr = x + (size_t) trow * n + blk * 32;
-    float amax = 0.f, mval = 0.f;
-#pragma unroll
-    for (int j = 0; j < 32; ++j) {
-        const float v = xr[j];
-        const float a = fabsf(v);
-        if (a > amax || (a == amax && v > mval)) {
-            amax = a;
-            mval = v;
-        }
-    }
-    const float d = mval / -8.0f;
-    const float id = d != 0.f ? 1.0f / d : 0.0f;
+    float d = 0.0f, id = 0.0f;
+    kv_q4_block_scale(xr, d, id);
     block_q4_0& b = out[(size_t) row * nb + blk];
     const uint16_t d_bits = __half_as_ushort(__float2half(d));
     *reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(out) + ((size_t) row * nb + blk) * sizeof(block_q4_0)) =
         d_bits;
 #pragma unroll
     for (int j = 0; j < 16; ++j) {
-        const float x0 = xr[j] * id + 8.5f;
-        const float x1 = xr[j + 16] * id + 8.5f;
-        const int q0 = __float2int_rz(x0);
-        const int q1 = __float2int_rz(x1);
-        const uint8_t c0 = (uint8_t) (q0 < 0 ? 0 : (q0 > 15 ? 15 : q0));
-        const uint8_t c1 = (uint8_t) (q1 < 0 ? 0 : (q1 > 15 ? 15 : q1));
+        const uint8_t c0 = kv_q4_nibble(xr[j], id);
+        const uint8_t c1 = kv_q4_nibble(xr[j + 16], id);
         b.qs[j] = (uint8_t) (c0 | (c1 << 4));
     }
 }
@@ -1075,7 +1083,10 @@ __global__ void store_q8_at_kernel(const float* __restrict__ x, int8_t* __restri
     const float* xr = x + (size_t) trow * n + blk * 32;
     float amax = 0.f;
 #pragma unroll
-    for (int j = 0; j < 32; ++j) amax = fmaxf(amax, fabsf(xr[j]));
+    for (int j = 0; j < 32; ++j) {
+        const float v = xr[j];
+        if (isfinite(v)) amax = fmaxf(amax, fabsf(v));
+    }
     const float d = kv_q8_clamp_scale(amax);
     const float id = d > 0.f ? 1.0f / d : 0.0f;
     scales[(size_t) row * (rs / 32) + blk] = __float2half(d);
@@ -3340,7 +3351,7 @@ __global__ void likeliest_kernel(const float* __restrict__ x, int n, Likeliest* 
     float sum = 0.0f;
     const auto one = [&](float v, int i) {
         if (v == m) at = min(at, i);
-        if (v > m - 20.0f) sum += expf(v - m);
+        if (v - m > -20.0f) sum += expf(v - m);
     };
 #pragma unroll 4
     for (int i = threadIdx.x; i < n4; i += blockDim.x) {
@@ -4422,7 +4433,10 @@ __global__ void store_q8_rows_kernel(const float* __restrict__ x, const RowCache
     const float* xr = x + (size_t) trow * n + blk * 32;
     float amax = 0.f;
 #pragma unroll
-    for (int j = 0; j < 32; ++j) amax = fmaxf(amax, fabsf(xr[j]));
+    for (int j = 0; j < 32; ++j) {
+        const float v = xr[j];
+        if (isfinite(v)) amax = fmaxf(amax, fabsf(v));
+    }
     const float d = kv_q8_clamp_scale(amax);
     const float id = d > 0.f ? 1.0f / d : 0.0f;
     const size_t rs = caches.rs ? caches.rs : (size_t) n;
@@ -4616,6 +4630,45 @@ __global__ void count_picks_kernel(const int32_t* __restrict__ ids, int rr, int 
 
 void count_picks(const int32_t* ids, int rr, int n_expert, int32_t* uses, void* stream) {
     if (rr > 0) count_picks_kernel<<<(rr + 255) / 256, 256, 0, cs(stream)>>>(ids, rr, n_expert, uses);
+}
+
+__global__ void record_window_picks_kernel(const int32_t* __restrict__ ids, int rr, int32_t* __restrict__ dst) {
+    const int k = blockIdx.x * blockDim.x + threadIdx.x;
+    if (k < rr) dst[k] = ids[k];
+}
+
+void record_window_picks(const int32_t* ids, int rr, int32_t* win_layer_ids, void* stream) {
+    if (rr > 0 && ids && win_layer_ids)
+        record_window_picks_kernel<<<(rr + 255) / 256, 256, 0, cs(stream)>>>(ids, rr, win_layer_ids);
+}
+
+__global__ void count_window_picks_accepted_kernel(int32_t* __restrict__ d_win_ids, int n_layers, int max_rows,
+                                                   int n_used, int n_expert, WinKeepRows keep,
+                                                   int32_t* __restrict__ d_use) {
+    const int total = n_layers * max_rows * n_used;
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int32_t id = d_win_ids[idx];
+    d_win_ids[idx] = -1;
+    if (id < 0 || id >= n_expert) return;
+    const int per_layer = max_rows * n_used;
+    const int il = idx / per_layer;
+    const int row = (idx - il * per_layer) / n_used;
+    const int kn = keep.n <= 0 ? 0 : (keep.n < kWinKeepMaxRows ? keep.n : kWinKeepMaxRows);
+    for (int i = 0; i < kn; ++i) {
+        if (static_cast<int>(keep.idx[i]) == row) {
+            atomicAdd(&d_use[static_cast<size_t>(il) * static_cast<size_t>(n_expert) + static_cast<size_t>(id)], 1);
+            return;
+        }
+    }
+}
+
+void count_window_picks_accepted(int32_t* d_win_ids, int n_layers, int max_rows, int n_used, int n_expert,
+                                 WinKeepRows keep, int32_t* d_use, void* stream) {
+    if (!d_win_ids || !d_use || n_layers <= 0 || max_rows <= 0 || n_used <= 0 || n_expert <= 0) return;
+    const int total = n_layers * max_rows * n_used;
+    count_window_picks_accepted_kernel<<<(total + 255) / 256, 256, 0, cs(stream)>>>(
+        d_win_ids, n_layers, max_rows, n_used, n_expert, keep, d_use);
 }
 
 void far_plan(const void* const* slots, const void* const* far, const int32_t* ids, int rr, int n_expert,
@@ -6204,14 +6257,14 @@ void attend_batch(void* blas, const float* q, const uint16_t* kcache, const uint
     const bool own = level == 2 && kq && vq && !strided && dim % 32 == 0 && width % 32 == 0 && score_floats >= 4 * qres &&
                      cells_f / n_head >= 64 * chunk_max;
     const bool f32 = own || (level >= 1 && kq && vq && !strided && work_rows_f >= 256 && score_floats >= 4 * qres);
-    const size_t cells = f32 ? cells_f : score_floats / 3 * 2;
+    const size_t cells = (f32 ? cells_f : score_floats / 3 * 2) & ~size_t(3);
     float* weight32 = score + cells;
     float* qg32 = score + 2 * cells;   // the grouped queries as floats, in the scratch past the scores and weights
 #else
     const bool own = false;
     const bool f32 = false;
     const int work_rows_f = 0;
-    const size_t cells = score_floats / 3 * 2;
+    const size_t cells = (score_floats / 3 * 2) & ~size_t(3);
 #endif
     if (bias && (own || f32)) throw std::invalid_argument("attend_batch: a bias is not taken on the FP32 products");
     half* weight = (half*) (score + cells);

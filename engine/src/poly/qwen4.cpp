@@ -8959,24 +8959,29 @@ void Qwen4::draft_input_q4(const int32_t* tokens, int64_t row, const float* h, i
     (void) synced_metal;
     float* direct_cur = nullptr;
 #endif
+    const auto wait_ev_hr = [&](const char* what) {
+        if (!ev_hr_) {
+            cudaEvent_t ev = nullptr;
+            ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "cudaEventCreate");
+            ev_hr_ = ev;
+        } else {
+            ck(cudaEventSynchronize((cudaEvent_t) ev_hr_), what);
+        }
+    };
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     if (mega_graph_ && d_tok_embd_ && d_tok_one_ && h_tok_one_ && n == 1 && !image_at(row)) {
         if (tokens[0] < 0 || tokens[0] >= n_vocab_) throw std::runtime_error("a token id is outside the vocabulary");
+        wait_ev_hr("mega tok_one");
         *h_tok_one_ = tokens[0];
         ck(cudaMemcpyAsync(d_tok_one_, h_tok_one_, sizeof(int32_t), cudaMemcpyHostToDevice, cs(st_)), "mega tok_one");
+        ck(cudaEventRecord((cudaEvent_t) ev_hr_, cs(st_)), "mega tok_one");
         DmtpDrafter::gather_embed_rows(d_tok_embd_, tok_type_, n_vocab_, d_tok_one_, 1, n_embd_, cur_, st_);
     } else
 #endif
     if (direct_cur) {
         for (int t = 0; t < n; ++t) input(tokens[t], row + t, direct_cur + (size_t) t * e);
     } else {
-        if (!ev_hr_) {
-            cudaEvent_t ev = nullptr;
-            ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "cudaEventCreate");
-            ev_hr_ = ev;
-        } else {
-            ck(cudaEventSynchronize((cudaEvent_t) ev_hr_), "embed");
-        }
+        wait_ev_hr("embed");
         if (ev_hr_alt_ && (size_t) n > ((size_t) rows_ * (size_t) streams()) / 2) {
             ck(cudaEventSynchronize((cudaEvent_t) ev_hr_alt_), "embed");
         }

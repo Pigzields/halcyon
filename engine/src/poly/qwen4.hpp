@@ -119,6 +119,7 @@ protected:
     bool supports_snap16() const override { return true; }
     void draft_rows(const int32_t* tokens, int first, int n) override;
     void draft_step(int32_t token, int i) override;
+    bool draft_guards_hr() const noexcept override { return true; }
     void draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeliest* out) override;
     bool try_mtp_chain_draft(int32_t token, int i, float* prob, int32_t* out_tok) override;
     size_t recurrent_floats() const override;

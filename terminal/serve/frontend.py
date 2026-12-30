@@ -1593,6 +1593,39 @@ def param_end(text: str, final: bool = False, name: str | None = None, hold: boo
                     or (names is not None and _stub_follows(after) is None):
                 return at if final else -2
         at = nxt(at + 1)
+    if final and names is not None:
+        # upstream #10203 (recover): no `</parameter>` closer at all — end the value at the next declared, not yet set
+        # parameter's `<parameter=NAME>` opener (outside quoted calls), or end the last value at the call's own
+        # `</function>` / `</tool_call>` when nothing or the next call follows.
+        if names:
+            k = text.find(PARAM_START)
+            while k >= 0:
+                if len(_QUOTED_OPEN.findall(text, 0, k)) <= text.count(FUNC_END, 0, k):
+                    gt = text.find(">", k + len(PARAM_START))
+                    nl = text.find("\n", k + len(PARAM_START))
+                    if gt >= 0 and (nl < 0 or gt < nl):
+                        if param_name(text[k + len(PARAM_START):gt], names) in names:
+                            return k
+                k = text.find(PARAM_START, k + 1)
+        pos = 0
+        while True:
+            fa = text.find(FUNC_END, pos)
+            ca = text.find(CALL_END, pos)
+            if fa < 0 and ca < 0:
+                break
+            k = fa if ca < 0 or (0 <= fa < ca) else ca
+            if len(_QUOTED_OPEN.findall(text, 0, k)) <= text.count(FUNC_END, 0, k):
+                after = text[k:]
+                m = _CLOSE_SEQ_RE.match(after)
+                if m:
+                    rest = after[m.end():].lstrip()
+                    if not rest or rest.startswith(CALL_START):
+                        return k
+                elif after.startswith(FUNC_END):
+                    rest = after[len(FUNC_END):].lstrip()
+                    if not rest or rest.startswith((CALL_START, FUNC_START)):
+                        return k
+            pos = k + 1
     return -1
 
 
@@ -2928,6 +2961,21 @@ class OutputParser:
         inline code (`_in_code`)."""
         return not self.fence and not self.line.strip() and self.ticks % 2 == 0 and not self._in_indented_block()
 
+    def _inline_call_opener_ok(self) -> bool:
+        """upstream #10174: in reasoning outside code, also accept a `<tool_call>` glued directly (zero intervening
+        whitespace) after sentence-ending punctuation (`:`, `.`, `!`, `?`) or a closing tag (`</actokens>`), while
+        keeping mid-sentence prose mentions (`I could run <tool_call>`, `Plan: <tool_call>`, `> <tool_call>`) as text."""
+        if self._opener_ok():
+            return True
+        if self._in_code():
+            return False
+        line = self.line
+        if not line:
+            return False
+        if line[-1] in ":.!?":
+            return True
+        return bool(re.search(r"</[A-Za-z_][A-Za-z0-9_]*>$", line))
+
     def _in_indented_block(self) -> bool:
         """#4703: the current line is part of an indented code block: four spaces or a tab, after a blank line or another such line."""
         return (self._prev_blank or self._indented) and self.line.startswith(("    ", "\t"))
@@ -2956,6 +3004,14 @@ class OutputParser:
         head = self.line + self.buf[:i]
         before = self.buf[i - 1] if i else self.line[-1:]
         after = self.buf[i + len(THINK_END):]
+        if self.schemas and after:
+            # upstream #10195: a call glued to the tag after the last code span of the reasoning (`...code;` + tag + `<tool_call>`)
+            # is the real end of the thinking, not a quote of the tag: the closing backtick does not open a quotation of it.
+            # A partial opener is held until the next characters show whether it is a call.
+            if after.startswith(CALL_START):
+                return False
+            if len(after) < len(CALL_START) and CALL_START.startswith(after):
+                return None
         if before == "`" and len(head) - len(head.rstrip("`")) >= 3:
             # EMPTY-0229: three backticks or more right before the tag are a code fence the model closed (a draft block in the thinking, then
             # `</think>` glued to its fence, then the answer: GSQ-RCO-IQ3_XXS writes "```</think>```python ..." in about a quarter of the turns), not
@@ -3590,7 +3646,7 @@ class OutputParser:
                 if tool >= 0 and (i < 0 or tool < i):
                     if tool:
                         out.append(Event("reasoning", self._track(self.buf[:tool])))
-                    if self._opener_ok():
+                    if self._inline_call_opener_ok():
                         self.buf = self.buf[tool:]
                         self.state = "rcall"
                     else:                            # mid-sentence, in a fence or in inline code: a quote

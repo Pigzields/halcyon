@@ -13,6 +13,8 @@
 #include "runtime.hpp"
 #include "gguf_vocab.hpp"
 #include "grammar.hpp"
+#include "nonfinite_error.hpp"
+#include "mtp_host_io_policy.hpp"
 #include "sampler.hpp"
 #include "guesses.hpp"
 #include "suffix_tree.hpp"
@@ -20,6 +22,7 @@
 #include "prefill_slice.hpp"
 #include "poly_memory_defaults.hpp"
 #include "shared_prefix_writer.hpp"
+#include "solo_df2_leviathan.hpp"
 #include "wide_cap.hpp"
 #include "strata/artifact/gguf_split.hpp"
 #include "strata/core/conversation_file.hpp"
@@ -188,6 +191,30 @@ bool is_fatal_gpu_exception(const std::exception& e) noexcept {
     std::printf("ERR fatal GPU error: %s\n", clean.c_str());
     std::fflush(stdout);
     std::_Exit(3);
+}
+
+std::atomic<int>& nan_inject_remaining() {
+    static std::atomic<int> rem{[]() {
+        const char* v = std::getenv("STRATA_POLY_NAN_INJECT");
+        return (v && *v) ? std::max(0, std::atoi(v)) : 0;
+    }()};
+    return rem;
+}
+
+inline void maybe_inject_nonfinite() {
+    auto& rem = nan_inject_remaining();
+    int cur = rem.load(std::memory_order_relaxed);
+    while (cur > 0) {
+        if (rem.compare_exchange_weak(cur, cur - 1, std::memory_order_relaxed))
+            throw strata::poly::NonFiniteLogitsError("injected via STRATA_POLY_NAN_INJECT");
+    }
+}
+
+inline void check_sparse_nonfinite(const float* sv, int sn) {
+    for (int k_nf = 0; k_nf < sn; ++k_nf) {
+        if (!std::isfinite(sv[k_nf]))
+            throw strata::poly::NonFiniteLogitsError("non-finite sparse shortlist logit");
+    }
 }
 
 int64_t unix_ms_now() {
@@ -1414,6 +1441,7 @@ struct Session {
         }
         if (omni_tree_on && most > 1) sam.sync_to(history.data(), (int) history.size());
         const auto pick = [&](const float* logits) {
+            maybe_inject_nonfinite();
             picked_from = logits;
             int32_t tok = 0;
             if (follow && r.produced < (int64_t) follow->size()) {
@@ -1430,6 +1458,7 @@ struct Session {
                         if (diff % engine.n_vocab() == 0) { srow = (int) (diff / engine.n_vocab()); is_w = true; }
                     }
                     if (srow >= 0 && engine.sparse_logits_row(srow, is_w, sv, si, sn)) {
+                        check_sparse_nonfinite(sv, sn);
                         bool any_ok = (gmask == nullptr);
                         if (!any_ok) {
                             for (int k = 0; k < sn; ++k) {
@@ -1447,11 +1476,13 @@ struct Session {
             return tok;
         };
         const auto pick_picked_eval = [&]() -> int32_t {
+            maybe_inject_nonfinite();
             const int32_t g = engine.picked(0);
             if (!grammar || grammar->try_accept_greedy(g)) return g;
             return pick(engine.logits_picked());
         };
         const auto pick_picked_row = [&](int row, bool& overridden) -> int32_t {
+            maybe_inject_nonfinite();
             const int32_t g = engine.picked(row);
             if (!grammar || grammar->try_accept_greedy(g)) return g;
             overridden = true;
@@ -1482,8 +1513,14 @@ struct Session {
         // draft block that guesses a token at a time: Qwen3.6 with its MTP block wrote 0.4% slower after a short
         // prompt (RTX 5090, UD-Q3_K_M).  With grammar active, optimistic try_accept_greedy() keeps GPU argmax on
         // the fast path and falls back to on-demand logits only on grammar violations.
-        const bool card_picks =
-            Sampler::greedy(s) && !follow && !reads_logits && (!engine.drafts() || engine.guesses_at_once());
+#if defined(STRATA_GPU_METAL)
+        constexpr bool kCardPicksMetal = true;
+#else
+        constexpr bool kCardPicksMetal = false;
+#endif
+        const bool card_picks = strata::poly::should_use_card_picks_for_greedy(
+            Sampler::greedy(s), follow != nullptr, reads_logits, engine.drafts(), engine.guesses_at_once(),
+            false, (engine.total_experts() > 0 && engine.cached_experts() >= engine.total_experts()), engine.n_vocab(), kCardPicksMetal);
         wide.start();
         if (max_new > 0) {
             const int burst_max = engine.max_burst_window();
@@ -1507,8 +1544,9 @@ struct Session {
             strata::poly::PolyTreeSpec omni_tree{};
             const int block_window = engine.guesses_at_once() ? most : mtp_window;
             const bool use_leviathan = leviathan && s.temperature > 0.f && !follow;
-            const bool use_dcut = engine.guesses_at_once() && !engine.is_dmtp_active() && !use_leviathan &&
-                                  Guesses::dcut_enabled();
+            const bool use_dcut = strata::poly::should_use_solo_dcut(
+                engine.guesses_at_once(), engine.is_dmtp_active(), use_leviathan, Guesses::dcut_enabled(),
+                strata::poly::leviathan_dcut_enabled());
             static const bool chain_cascade_on = [] {
                 const char* v = std::getenv("STRATA_POLY_CHAIN_CASCADE");
                 return !(v != nullptr && v[0] == '0');
@@ -1554,6 +1592,7 @@ struct Session {
             bool prefetched_draft = false;
             int32_t prefetched_anchor = -1;
             int64_t prefetched_pos = -1;
+            try {
             int32_t t = pick(engine.logits());   // picked, and not shown yet
             while (show(t)) {
                 maybe_shrink_host_ram(false);
@@ -1582,16 +1621,23 @@ struct Session {
                             bool more = true;
                             int32_t next_t = t;
                             bool burst_override = false;
+                            bool burst_nf = false;
+                            std::string burst_nf_msg;
                             engine.burst_window(w, bt, card_picks, [&](int off, int m) -> bool {
+                              try {
                                 for (int j = 0; j < m; ++j) {
                                     const int idx = off + j;
                                     if (idx < bt - 1) {
                                         if (use_leviathan) {
+                                            maybe_inject_nonfinite();
                                             const float* lg = engine.logits_of(j);
                                             picked_from = lg;
                                             int32_t tok_out = 0;
                                             { const float* sv = nullptr; const int32_t* si = nullptr; int sn = 0;
-                                              if (engine.sparse_logits_row(idx, true, sv, si, sn)) sampler.set_sparse_hint(sv, si, sn); }
+                                              if (engine.sparse_logits_row(j, true, sv, si, sn)) {
+                                                  check_sparse_nonfinite(sv, sn);
+                                                  sampler.set_sparse_hint(sv, si, sn);
+                                              } }
                                             const bool acc = sampler.verify_leviathan(
                                                 lg, engine.n_vocab(), s, history, rng, w[idx + 1], nullptr, nullptr, 0,
                                                 tok_out, grammar ? grammar->next_bitmask() : nullptr);
@@ -1619,7 +1665,13 @@ struct Session {
                                     }
                                 }
                                 return true;
+                              } catch (const strata::poly::NonFiniteLogitsError& e) {
+                                burst_nf = true;
+                                burst_nf_msg = e.what();
+                                return false;
+                              }
                             }, /*keep_logits=*/grammar != nullptr);
+                            if (burst_nf) throw strata::poly::NonFiniteLogitsError(burst_nf_msg);
                             t = next_t;
                             engine.burst_keep(right + 1);
                             kept.read(w, right + 1);
@@ -1673,16 +1725,23 @@ struct Session {
                             bool more = true;
                             int32_t next_t = t;
                             bool burst_override = false;
+                            bool burst_nf = false;
+                            std::string burst_nf_msg;
                             engine.burst_window(w, bt, card_picks, [&](int off, int m) -> bool {
+                              try {
                                 for (int j = 0; j < m; ++j) {
                                     const int idx = off + j;
                                     if (idx < bt - 1) {
                                         if (use_leviathan) {
+                                            maybe_inject_nonfinite();
                                             const float* lg = engine.logits_of(j);
                                             picked_from = lg;
                                             int32_t tok_out = 0;
                                             { const float* sv = nullptr; const int32_t* si = nullptr; int sn = 0;
-                                              if (engine.sparse_logits_row(idx, true, sv, si, sn)) sampler.set_sparse_hint(sv, si, sn); }
+                                              if (engine.sparse_logits_row(j, true, sv, si, sn)) {
+                                                  check_sparse_nonfinite(sv, sn);
+                                                  sampler.set_sparse_hint(sv, si, sn);
+                                              } }
                                             const bool acc = sampler.verify_leviathan(
                                                 lg, engine.n_vocab(), s, history, rng, w[idx + 1], nullptr, nullptr, 0,
                                                 tok_out, grammar ? grammar->next_bitmask() : nullptr);
@@ -1710,7 +1769,13 @@ struct Session {
                                     }
                                 }
                                 return true;
+                              } catch (const strata::poly::NonFiniteLogitsError& e) {
+                                burst_nf = true;
+                                burst_nf_msg = e.what();
+                                return false;
+                              }
                             }, /*keep_logits=*/grammar != nullptr);
+                            if (burst_nf) throw strata::poly::NonFiniteLogitsError(burst_nf_msg);
                             t = next_t;
                             engine.burst_keep(right + 1);
                             kept.read(w, right + 1);
@@ -2054,7 +2119,7 @@ struct Session {
                 // When Block 1 produced a full confident block (use.t == most == 8, greedy T=0, linear),
                 // extend up to M=15 and verify in ONE zero-replay RO burst_window() (captured CUDA Graph on full-VRAM,
                 // 1-pass bit-plane LM head + cold-expert amortization on 8 GB offload). 100% lossless T=0!
-                if (chain_cascade_on && ask && !use.lookup && active_tree == nullptr && !use_leviathan &&
+                if (chain_cascade_on && ask && engine.guesses_at_once() && !use.lookup && active_tree == nullptr && !use_leviathan &&
                     s.temperature <= 0.0f && card_picks && use.t == most && most >= 8 && engine.can_burst_window() &&
                     engine.max_burst_window() >= 15) {
                     const int64_t ctx_room = engine.max_context() - draft_pos;
@@ -2154,7 +2219,10 @@ struct Session {
                             bool more = true;
                             int32_t next_t = t;
                             bool burst_override = false;
+                            bool burst_nf = false;
+                            std::string burst_nf_msg;
                             engine.burst_window(w, bt, card_picks, [&](int off, int m) -> bool {
+                              try {
                                 for (int j = 0; j < m; ++j) {
                                     const int idx = off + j;
                                     if (idx < bt - 1) {
@@ -2171,7 +2239,13 @@ struct Session {
                                     }
                                 }
                                 return true;
+                              } catch (const strata::poly::NonFiniteLogitsError& e) {
+                                burst_nf = true;
+                                burst_nf_msg = e.what();
+                                return false;
+                              }
                             }, /*keep_logits=*/grammar != nullptr);
+                            if (burst_nf) throw strata::poly::NonFiniteLogitsError(burst_nf_msg);
                             t = next_t;
                             engine.burst_keep(right + 1);
                             kept.read(w, right + 1);
@@ -2271,8 +2345,10 @@ struct Session {
                         const int q_n = have_df2_q ? dctx.top_k : 0;
                         const int32_t* gmask = grammar ? grammar->next_bitmask() : nullptr;
                         int32_t tok_out = 0;
+                        maybe_inject_nonfinite();
                         { const float* sv = nullptr; const int32_t* si = nullptr; int sn = 0;
                           if (engine.sparse_logits_row(j, true, sv, si, sn)) {
+                              check_sparse_nonfinite(sv, sn);
                               bool any_ok = (gmask == nullptr);
                               if (!any_ok) {
                                   for (int k = 0; k < sn; ++k) {
@@ -2394,6 +2470,18 @@ struct Session {
                     prefetched_anchor = t;
                     prefetched_pos = engine.pos();
                 }
+            }
+            } catch (const strata::poly::NonFiniteLogitsError& e) {
+                std::fprintf(stderr, "strata serve: non-finite logits (#879) (%s) at pos=%lld produced=%lld: "
+                                     "ending request (DONE nonfinite) and dropping cached state\n",
+                             e.what(), (long long) engine.pos(), (long long) r.produced);
+                std::fflush(stderr);
+                flush_tokens();
+                flush_decode_window(true);
+                engine.clear_fused_draft();
+                r.finish = "nonfinite";
+                r.decode_ms = ms_since(t0);
+                return r;
             }
         }
         flush_decode_window(true);
@@ -3713,6 +3801,7 @@ int serve(Session& ss, double idle_seconds = 0.0) {
         bool prefetched = false;
         int32_t prefetched_anchor = -1;
         int64_t prefetched_pos = -1;
+        uint64_t decode_steps = 0;
         void reset(int s, int max_t) {
             slot = s;
             guesses = Guesses{};
@@ -3720,6 +3809,7 @@ int serve(Session& ss, double idle_seconds = 0.0) {
             prefetched = false;
             prefetched_anchor = -1;
             prefetched_pos = -1;
+            decode_steps = 0;
         }
     } solo_df2;
     // --basinkv-pool-mib: the shared cold pool fails a slot's sequence, not the engine.  end_slot(): its answer
@@ -3852,6 +3942,10 @@ int serve(Session& ss, double idle_seconds = 0.0) {
                     }
                 } restore_bound{engine};
                 engine.bind(seq);
+                struct SoloDrawCtxGuard {
+                    ~SoloDrawCtxGuard() { strata::poly::dflash2_draw_context().clear(); }
+                } solo_draw_ctx_guard;
+                strata::poly::dflash2_draw_context().clear();
 
                 const Clock::time_point round = Clock::now();
                 Sampler& sp = samplers[b];
@@ -3927,18 +4021,34 @@ int serve(Session& ss, double idle_seconds = 0.0) {
 
                     int32_t w[strata::spec::DraftPolicy::kMaxT], d[strata::spec::DraftPolicy::kMaxT];
                     float dp[strata::spec::DraftPolicy::kMaxT];
-                    const bool use_dcut = Guesses::dcut_enabled();
+                    const bool use_lev_draft = ss.leviathan && !on_card && sl.s.temperature > 0.f;
+                    const bool use_dcut = strata::poly::should_use_solo_dcut(
+                        /*guesses_at_once=*/true, engine.is_dmtp_active(), use_lev_draft, Guesses::dcut_enabled(),
+                        strata::poly::leviathan_dcut_enabled());
                     const bool ask = solo_df2.guesses.begin(/*blocks=*/true, solo_df2.policy, /*at_once=*/true);
                     const auto count = [&](int in, int n, bool fused = false) {
                         return solo_df2.guesses.end(in, n, ms_since(round), engine.took_record(), fused);
                     };
-                    const bool have_prefetched = solo_df2.prefetched && solo_df2.prefetched_anchor == sl.next &&
-                                                 solo_df2.prefetched_pos == engine.pos() && engine.fused_draft_ready();
+                    const int64_t draft_pos_lev = engine.pos();
+                    const bool have_prefetched = !use_lev_draft && solo_df2.prefetched &&
+                                                 solo_df2.prefetched_anchor == sl.next &&
+                                                 solo_df2.prefetched_pos == draft_pos_lev && engine.fused_draft_ready();
                     solo_df2.prefetched = false;
+                    if (use_lev_draft && engine.fused_draft_ready()) engine.clear_fused_draft();
 
                     strata::spec::DraftPolicy::Pick use = solo_df2.policy.choose(1, 0, 0);
                     int dcut_sent = 0;
                     if (ask) {
+                        auto& dctx = strata::poly::dflash2_draw_context();
+                        if (use_lev_draft && ss.draw_temp_scale > 0.f) {
+                            dctx.temperature = sl.s.temperature * ss.draw_temp_scale;
+                            dctx.seed = sl.s.seed != 0 ? (uint64_t) sl.s.seed : sl.rng();
+                            dctx.counter =
+                                ((uint64_t) draft_pos_lev << 4) + ((uint64_t) solo_df2.decode_steps << 3);
+                            dctx.valid = false;
+                        } else {
+                            dctx.clear();
+                        }
                         const int max_d = most - 1;
                         int n_d = 0;
                         if (engine.is_dmtp_active() && max_d > 0) {
@@ -3992,7 +4102,9 @@ int serve(Session& ss, double idle_seconds = 0.0) {
                          (int64_t) engine.max_context() - (int64_t) sl.held.size() - 1});
                     use.t = std::max(1, max_t);
                     if (sl.grammar && sl.grammar->active() && use.t > 1) {
-                        use.t = 1 + sl.grammar->prune_drafts(d, use.t - 1);
+                        if (!(use_lev_draft && strata::poly::dflash2_draw_context().valid)) {
+                            use.t = 1 + sl.grammar->prune_drafts(d, use.t - 1);
+                        }
                     }
 
                     if (use.t == 1) {
@@ -4031,26 +4143,82 @@ int serve(Session& ss, double idle_seconds = 0.0) {
                     int kept_n = 1;
                     int right = 0;
                     bool any_override = false;
-                    int32_t t = pick_row(0, any_override);
-                    bool more = emit_tok(t);
-                    while (more && kept_n < use.t && t == w[kept_n]) {
-                        sl.held.push_back(t);
-                        t = pick_row(kept_n, any_override);
-                        ++right;
-                        ++kept_n;
+                    int32_t t = 0;
+                    bool more = true;
+                    const bool use_lev_solo = use_lev_draft;
+                    if (use_lev_solo) {
+                        const auto& dctx = strata::poly::dflash2_draw_context();
+                        const bool have_df2_q = dctx.valid && dctx.pos == draft_pos_lev &&
+                                                dctx.anchor == w[0] && dctx.n_drafts >= use.t - 1;
+                        const auto lev_res = strata::poly::run_solo_df2_leviathan_verify(
+                            w, use.t,
+                            [](int32_t&) -> bool { return false; },
+                            [&](int row, int32_t draft_tok, int32_t& tok_out) -> bool {
+                                const int32_t* q_ids = have_df2_q ? (dctx.q_ids + row * dctx.top_k) : nullptr;
+                                const float* q_p = have_df2_q ? (dctx.q_p + row * dctx.top_k) : nullptr;
+                                const int q_n = have_df2_q ? dctx.top_k : 0;
+                                const int32_t* gmask = sl.grammar ? sl.grammar->next_bitmask() : nullptr;
+                                const float* lg = engine.logits_of(row);
+                                {
+                                    const float* sv = nullptr;
+                                    const int32_t* si = nullptr;
+                                    int sn = 0;
+                                    if (engine.sparse_logits_row(row, true, sv, si, sn)) {
+                                        bool any_ok = (gmask == nullptr);
+                                        if (!any_ok) {
+                                            for (int k = 0; k < sn; ++k) {
+                                                const int32_t id = si[k];
+                                                if (id >= 0 && id < engine.n_vocab() &&
+                                                    ((static_cast<uint32_t>(gmask[id >> 5]) >> (id & 31)) & 1u)) {
+                                                    any_ok = true;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        if (any_ok) sp.set_sparse_hint(sv, si, sn);
+                                        else lg = engine.dense_logits_row(row, true);
+                                    }
+                                }
+                                return sp.verify_leviathan(lg, engine.n_vocab(), sl.s, sl.held, sl.rng, draft_tok,
+                                                           q_ids, q_p, q_n, tok_out, gmask);
+                            },
+                            [&](int32_t tok_out) {
+                                if (sl.grammar) sl.grammar->accept(tok_out);
+                            },
+                            emit_tok,
+                            [&](int32_t tok_out) { sl.held.push_back(tok_out); },
+                            [&](int row, bool& ov) { return pick_row(row, ov); });
+                        t = lev_res.next_token;
+                        kept_n = lev_res.kept_n;
+                        right = lev_res.right;
+                        more = lev_res.more;
+                        any_override = lev_res.any_override;
+                        sl.next = t;
+                        engine.keep(kept_n);
+                    } else {
+                        t = pick_row(0, any_override);
                         more = emit_tok(t);
+                        while (more && kept_n < use.t && t == w[kept_n]) {
+                            sl.held.push_back(t);
+                            t = pick_row(kept_n, any_override);
+                            ++right;
+                            ++kept_n;
+                            more = emit_tok(t);
+                        }
+                        sl.next = t;
+                        engine.keep(kept_n);
                     }
-                    sl.next = t;
-                    engine.keep(kept_n);
+                    ++solo_df2.decode_steps;
                     if (any_override) engine.clear_fused_draft();
 
-                    const int acc_step = right + (more ? 0 : (kept_n < use.t && t == w[kept_n] ? 1 : 0));
+                    const int acc_step =
+                        use_lev_solo ? right : (right + (more ? 0 : (kept_n < use.t && t == w[kept_n] ? 1 : 0)));
                     sl.drafts_off += use.t - 1;
                     sl.drafts_acc += acc_step;
                     if (use_dcut && dcut_sent > 0) solo_df2.guesses.observe_block(use.t - 1, right);
                     solo_df2.policy.observe(false, use.t, right, 0,
                                             count(use.t, kept_n, engine.fused_draft_ready()));
-                    if (more && engine.fused_draft_ready()) {
+                    if (more && !use_lev_solo && engine.fused_draft_ready()) {
                         solo_df2.prefetched = true;
                         solo_df2.prefetched_anchor = t;
                         solo_df2.prefetched_pos = engine.pos();
@@ -4098,6 +4266,23 @@ int serve(Session& ss, double idle_seconds = 0.0) {
                     sl.active = false;
                     sl.grammar.reset();
                     solo_df2.prefetched = false;
+                    std::fflush(stdout);
+                    maybe_emit_cache();
+                    return true;
+                } catch (const strata::poly::NonFiniteLogitsError& e) {
+                    flush_solo_df2_decode_window(true);
+                    std::fprintf(stderr, "strata-poly: batch-df2: non-finite logits (#879) (%s) in slot %zu: "
+                                         "ending slot (BDONE nonfinite) and resetting state\n",
+                                 e.what(), b);
+                    std::fflush(stderr);
+                    emit_bdone(b, sl, "nonfinite");
+                    sl.active = false;
+                    sl.held.clear();
+                    sl.grammar.reset();
+                    solo_df2.prefetched = false;
+                    try { engine.bind(seq); engine.reset(); } catch (const std::exception& ce) {
+                        if (is_fatal_gpu_exception(ce)) exit_poly_fatal_gpu(ce.what());
+                    }
                     std::fflush(stdout);
                     maybe_emit_cache();
                     return true;
@@ -5435,13 +5620,22 @@ int serve(Session& ss, double idle_seconds = 0.0) {
                 std::printf("RESUME %lld\n", n);
                 if (s.seed != 0) ss.rng.seed(s.seed);
                 const int32_t* gmask = req_grammar ? req_grammar->next_bitmask() : nullptr;
-                first = (int32_t) ss.sampler.pick(slots[(size_t) admit].first.data(), engine.n_vocab(), s, ids, ss.rng,
-                                                  gmask);
-                if (req_grammar) req_grammar->accept(first);
-                std::printf("T %d\n", (int) first);
-                std::fflush(stdout);
-                r.produced = 1;
-                r.finish = ss.is_eos(first) ? "stop" : lines.stop.load() ? "cancel" : "length";
+                try {
+                    maybe_inject_nonfinite();
+                    first = (int32_t) ss.sampler.pick(slots[(size_t) admit].first.data(), engine.n_vocab(), s, ids, ss.rng,
+                                                      gmask);
+                    if (req_grammar) req_grammar->accept(first);
+                    std::printf("T %d\n", (int) first);
+                    std::fflush(stdout);
+                    r.produced = 1;
+                    r.finish = ss.is_eos(first) ? "stop" : lines.stop.load() ? "cancel" : "length";
+                } catch (const strata::poly::NonFiniteLogitsError& e) {
+                    std::fprintf(stderr, "strata serve: non-finite logits (#879) (%s) in ahead pick: "
+                                         "ending request (DONE nonfinite) and dropping cached state\n", e.what());
+                    std::fflush(stderr);
+                    r.produced = 0;
+                    r.finish = "nonfinite";
+                }
             } else {
                 engine.bind(0);
                 from_slot(ids, &resumed_yielded_unread, &yielded_slot, req_prefill_only);
@@ -5578,6 +5772,7 @@ int serve(Session& ss, double idle_seconds = 0.0) {
                 co_ok = ss.co_done;
                 ss.co_read.clear();
                 if (ss.flags.o.auto_prefix_mib > 0 && r.gave_way < 0 && std::strcmp(r.finish, "cancel") != 0 &&
+                    std::strcmp(r.finish, "nonfinite") != 0 &&
                     pictures.at.empty() && prefix_at > 0 && prefix_at < n) {
                     (void) ss.kept.pin_auto_prefix(prefix_at);
                 }
@@ -5651,6 +5846,18 @@ int serve(Session& ss, double idle_seconds = 0.0) {
                           (long long) r.guessed, (long long) r.guessed_right);
             emit_ttrace_stats("request_done", unix_ms_now(), r.prompt_ms + r.decode_ms, now, before, extra);
         };
+        if (std::strcmp(r.finish, "nonfinite") == 0) {
+            ss.kept.drop_all();
+            for (auto& bslot : slots) {
+                if (!bslot.active) bslot = Slot{};
+            }
+            try { engine.end_read(); } catch (const std::exception& ce) {
+                if (is_fatal_gpu_exception(ce)) exit_poly_fatal_gpu(ce.what());
+            }
+            try { engine.reset(); } catch (const std::exception& ce) {
+                if (is_fatal_gpu_exception(ce)) exit_poly_fatal_gpu(ce.what());
+            }
+        }
         if (admit < 0) emit_single_request_done();
         // the cache's share of the experts looked up while answering: a prompt batch's go through VRAM either way
         const long long hits = now.gpu_experts - before.gpu_experts;

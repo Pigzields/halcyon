@@ -295,7 +295,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                                                  ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
                                                                  ${_strata_gpu_include_directories})
     add_library(strata_poly_qwen4_opt STATIC $<TARGET_OBJECTS:strata_poly_qsa_tc_obj> src/poly/qwen4_gdn_prompt.cu
-                src/poly/qwen4_qsa_select.cu)
+                src/poly/qwen4_qsa_select.cu src/poly/moe_iq3s_tc.cu)
     target_include_directories(strata_poly_qwen4_opt PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                              ${_strata_gpu_include_directories})
     target_link_libraries(strata_poly_qwen4_opt PUBLIC strata_kernels ${_strata_gpu_runtime_target})
@@ -777,6 +777,16 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     add_test(NAME poly_moe_grouped_test COMMAND poly_moe_grouped_test)
     set_tests_properties(poly_moe_grouped_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   endif()
+  if(STRATA_ENABLE_CUDA)
+    add_executable(poly_moe_iq3s_tc_test src/poly/moe_iq3s_tc_test.cu src/poly/kernels.cu)
+    target_include_directories(poly_moe_iq3s_tc_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                             ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
+                                                             ${_strata_gpu_include_directories})
+    target_link_libraries(poly_moe_iq3s_tc_test PRIVATE strata_poly_qwen4_opt strata_kernels
+                                                        ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
+    add_test(NAME poly_moe_iq3s_tc_test COMMAND poly_moe_iq3s_tc_test)
+    set_tests_properties(poly_moe_iq3s_tc_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  endif()
   # the Q8_0 KV cache kernels (store_q8 / store_q8_at) against a host reference (GPU, synthetic, no model)
   if(STRATA_BUILD_TESTS)
     add_executable(poly_kv_q8_test src/poly/kv_q8_test.cpp src/poly/kernels.cu)
@@ -968,6 +978,12 @@ if(STRATA_BUILD_TESTS)
                                               src/poly/conversation_disk_store.cpp)
   target_link_libraries(conversation_disk_store_test PRIVATE Threads::Threads)
   add_test(NAME conversation_disk_store_test COMMAND conversation_disk_store_test)
+  add_executable(poly_mtp_host_io_policy_test src/poly/mtp_host_io_policy_test.cpp)
+  target_include_directories(poly_mtp_host_io_policy_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
+  add_test(NAME poly_mtp_host_io_policy_test COMMAND poly_mtp_host_io_policy_test)
+  add_executable(poly_swap_accept_accounting_test src/poly/swap_accept_accounting_test.cpp)
+  target_include_directories(poly_swap_accept_accounting_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
+  add_test(NAME poly_swap_accept_accounting_test COMMAND poly_swap_accept_accounting_test)
   add_executable(poly_conversations_test src/poly/conversations_test.cpp src/poly/spill.cpp
                                          src/poly/conversation_disk_store.cpp)
   target_compile_definitions(poly_conversations_test PRIVATE STRATA_POLY_HAVE_DISK_STORE=1)

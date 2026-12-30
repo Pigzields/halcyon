@@ -6034,9 +6034,10 @@ __global__ void q4_kv_store_nvfp4_kernel(const float* __restrict__ k, const floa
     const bool is_v = blockIdx.z != 0u;
     const int tid = (int) threadIdx.x;
 
-    const float x = (tid < head_dim)
-                        ? (is_v ? v : k)[(t * (size_t) n_kv + (size_t) h) * (size_t) head_dim + (size_t) tid]
-                        : 0.0f;
+    const float raw_x = (tid < head_dim)
+                            ? (is_v ? v : k)[(t * (size_t) n_kv + (size_t) h) * (size_t) head_dim + (size_t) tid]
+                            : 0.0f;
+    const float x = isfinite(raw_x) ? raw_x : 0.0f;
     float amax = fabsf(x);
 #pragma unroll
     for (int o = 8; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o, 16));
