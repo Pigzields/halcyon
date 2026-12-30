@@ -57,7 +57,21 @@ All three models share the same `strata-poly` binary and speculative drafter:
 | **`PQEP50-v3`** (50% pruned) | Fast coding | `8.6 s` | `1,950 / 5,120` (`38.1%`) | **`190.4 tok/s`** (`298.8` JSON) | **`2,926 tok/s`** | `997 MiB` |
 | **`Swift Uncensored`** | Uncensored general | `12.9 s` | `2,820 / 10,240` (`27.5%`) | `172.0 tok/s` | `2,903 tok/s` | `989 MiB` |
 
-### 3. Why `--kv nvfp4` beats `--kv q8_0` on 8 GiB VRAM
+### 3. RULER-style long-context evaluation (`64K / 128K / 256K`, `Swift Q3_K`, `--kv nvfp4`)
+
+*Cold full-context prompts (`0` prefix tokens reused), `temperature=0.0`, `enable_thinking=False`, 4 synthetic tasks × 3 tiers (`12` prompts, `54` scored sub-items). `0` false positives, `0` `nonfinite` retries, `0` errors; `min VRAM free = 1,013 MiB`, `min RAM avail = 10,491 MiB` (`10.2 GiB`).*
+
+| Task | 64K Tier | 128K Tier | 256K Tier | Total |
+|---|---:|---:|---:|---:|
+| **`NIAH_MK_UUID`** (4 UUIDs / 32 pairs)\* | **`4/4`** (`64.7K`, `204.4 t/s`) | **`4/4`** (`130.5K`, `216.1 t/s`) | **`4/4`** (`254.9K`, `193.7 t/s`) | **`12/12` (`100%`)** |
+| **`NIAH_MV`** (4 values, 24 distractors) | **`4/4`** (`54.5K`) | **`4/4`** (`130.1K`) | **`4/4`** (`255.2K`) | **`12/12` (`100%`)** |
+| **`VT`** (5-hop chain, 3 distractor chains) | **`5/5`** (`66.1K`, `0 FP`) | **`5/5`** (`130.5K`, `0 FP`) | **`5/5`** (`255.6K`, `0 FP`) | **`15/15` (`100%`, `0 FP`)** |
+| **`CWE`** (top-5 common words, `25×` vs `≤2×`) | **`5/5`** (`71.9K`) | **`5/5`** (`131.6K`) | **`5/5`** (`256.3K`) | **`15/15` (`100%`)** |
+| **Tier Total / Avg Cold Prefill** | **`18/18`** (`2,278 tok/s`) | **`18/18`** (`2,286 tok/s`) | **`18/18`** (`2,230 tok/s`) | **`54/54` (`100%`)** |
+
+*\*Initial `NIAH_MK_UUID` run (without `--- BEGIN/END TEXT ---` delimiters and with `max_tokens=256`, `est_ov=950`) hit `3/4` + first `24/36` exact chars of UUID #4 at `261.6K` (cut off by `max_tokens=256`) and echoed `[0000]` at `32.1K`/`119.4K` (raw initial total `45/54 = 83.3%`, `256K: 17/18 = 94.4%`). Rerunning those 3 prompts with 2-point token calibration, explicit `--- BEGIN/END TEXT ---` + `Question:`/`Answer:` framing, and `max_tokens=384` scored `12/12` (`finish=stop`, `0` errors).*
+
+### 4. Why `--kv nvfp4` beats `--kv q8_0` on 8 GiB VRAM
 
 - `nvfp4` KV uses `576 B/row` total (`288 K + 288 V`) vs `1,088 B/row` (`544 K + 544 V`) for `q8_0`.
 - On an 8 GiB RTX 3070 Ti, `q8_0` cost **-107 resident GPU experts**, dropped free VRAM to `931 MiB`, used `+2.9 GiB` more host RAM, and ran **3.5%–6.7% slower**. Keeping `--kv nvfp4` with `#879`/`#963` + KV `isfinite` guards is strictly faster and keeps `>1 GiB` VRAM headroom.
