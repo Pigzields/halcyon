@@ -863,6 +863,8 @@ public:
     /// block cache once the prompt has ended at kv_stage_above tokens or more, promote_kv() maps it whole again.
     bool kv_staged() const { return kv_staged_; }
     bool kv_demoted() const { return kv_demoted_; }
+    /// Effective exact host block cache, after load() settles compatibility.
+    bool exact_host_kv_enabled() const { return opt_.kv_block_cache > 0 && opt_.kv_resident > 0; }
     void demote_kv(bool force = false);   // force: whatever the prompt's length (the cache does not fit any more)
     bool promote_kv();   // false: the card cannot map the whole cache, the cut layout stays
     /// Releases KV VRAM/buffers of a reset sequence (pos() == 0, win_ == 0) across all cards, returning bytes freed.

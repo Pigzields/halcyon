@@ -857,7 +857,300 @@ struct StageNextTestAccess {
 };
 }  // namespace strata::poly
 
-int main() {
+static void exact_hostkv_batch_regression(const fs::path& path) {
+    const auto feed = [](Engine& e, const int32_t* ids, int n) {
+        for (int off = 0; off < n; off += 64) e.eval(ids + off, std::min(64, n - off), off + 64 >= n);
+    };
+    std::vector<int32_t> long_prompt(300), dec(12);
+    for (int i = 0; i < 300; ++i) long_prompt[(size_t)i] = (i * 7 + 3) % 64;
+    for (int i = 0; i < 12; ++i) dec[(size_t)i] = (i * 13 + 5) % 64;
+    const auto maxdiff = [](const float* a, const std::vector<float>& b) {
+        double md = 0;
+        for (size_t i = 0; i < b.size(); ++i) {
+            if (!std::isfinite(a[i]) || !std::isfinite(b[i])) return std::numeric_limits<double>::infinity();
+            md = std::max(md, std::fabs((double)a[i] - (double)b[i]));
+        }
+        return md;
+    };
+    // Exact host KV with two independently written batch slots.  A dense fallback is not a pass:
+    // these deliberately different prompts cross the 128-row ring, are copied into independent slots,
+    // and decode together.  Compare against the same batched dense Q8 path.
+    {
+        const auto batch_run = [&](bool host, std::vector<std::vector<float>>& out) {
+            Options o;
+            o.model = path.string();
+            o.max_context = 512;
+            o.prompt_batch = 64;
+            o.kv_grow = true;
+            o.kv_format = KvFmt::kQ8_0;
+            if (host) {
+                o.kv_resident = 128 + 4 * (32 + 16);
+                o.kv_block_cache = 32;
+                o.kv_block_bypass = 16;
+            }
+            o.batch = 2;
+            o.graphs = false;
+            auto e = Engine::open(o);
+            if (host && !e->exact_host_kv_enabled()) return false;
+            std::vector<int32_t> second = long_prompt;
+            for (auto& id : second) id = (id + 17) % 64;
+            e->bind(0);
+            feed(*e, long_prompt.data(), (int) long_prompt.size());
+            e->copy_seq(0, 1);
+            e->reset();
+            feed(*e, second.data(), (int) second.size());
+            e->copy_seq(0, 2);
+            for (int k = 0; k < 8; ++k) {
+                const int seqs[2] = {1, 2};
+                const int32_t ids[2] = {dec[(size_t) k], (dec[(size_t) k] + 19) % 64};
+                e->step(seqs, ids, 2);
+                for (int row = 0; row < 2; ++row)
+                    out.emplace_back(e->logits_of(row), e->logits_of(row) + e->n_vocab());
+            // step() without guesses has already committed both rows.
+            }
+            return true;
+        };
+        bool enabled = false, parity = false;
+        double diff = -1.0;
+        try {
+            std::vector<std::vector<float>> ref, got;
+            enabled = batch_run(true, got);
+            const bool dense = enabled && batch_run(false, ref);
+            if (dense && enabled && ref.size() == got.size() && !ref.empty()) {
+                diff = 0;
+                for (size_t r = 0; r < ref.size(); ++r)
+                    diff = std::max(diff, maxdiff(got[r].data(), ref[r]));
+                parity = std::isfinite(diff) && diff < 1e-3;
+            }
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "  Qwen4 batch exact host KV: %s\n", e.what());
+        }
+        expect(enabled, "Qwen4 batch exact host KV: host block cache remains enabled");
+        expect(parity, "Qwen4 batch exact host KV: independent wrapped sessions match dense Q8 logits");
+        if (!parity) std::fprintf(stderr, "  batch host KV max |dlogit| %g\n", diff);
+    }
+}
+
+// The full GDN + PLE + QSA + embedded MTP test fixture, with a Q8 plane width
+// suitable for host-KV DMA (scales row is 16 bytes).
+static void write_exact_hostkv_mtp_fixture(const fs::path& path) {
+    constexpr uint32_t kTrunk = 2, kNextn = 1, kAll = kTrunk + kNextn;
+    constexpr uint32_t kEmbd = 256, kVocab = 256, kHc = 4, kHcDim = kHc * kEmbd, kHcLr = 256;
+    constexpr uint32_t kExp = 4, kUsed = 2, kFfExp = 256, kFfSh = 256;
+    constexpr uint32_t kHead = 4, kKv = 1, kDim = 256, kRot = 64;
+    constexpr uint32_t kSDim = 128, kKHeads = 1, kVHeads = 2, kDInner = 256, kConv = 4;
+    constexpr uint32_t kConvDim = 2 * kKHeads * kSDim + kDInner;
+    constexpr uint32_t kIdxHeads = 2, kIdxDim = 128, kIdxTopK = 8;
+    constexpr uint32_t kPleNgram = 3, kPlePerGram = 2, kPleConvK = 4, kPleHeadDim = 64, kPleRows = 64;
+
+
+    {
+        GgufBuilder m;
+        m.add_str("general.architecture", "qwen4exp");
+        m.add_u32("qwen4exp.block_count", kAll);
+        m.add_u32("qwen4exp.nextn_predict_layers", kNextn);
+        m.add_u32("qwen4exp.embedding_length", kEmbd);
+        m.add_u32("qwen4exp.vocab_size", kVocab);
+        m.add_f32("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6f);
+        m.add_u32("qwen4exp.expert_count", kExp);
+        m.add_u32("qwen4exp.expert_used_count", kUsed);
+        m.add_u32("qwen4exp.expert_feed_forward_length", kFfExp);
+        m.add_u32("qwen4exp.expert_shared_feed_forward_length", kFfSh);
+        m.add_u32("qwen4exp.hyper_connection.count", kHc);
+        m.add_u32("qwen4exp.hyper_connection.low_rank", kHcLr);
+        m.add_u32("qwen4exp.attention.head_count", kHead);
+        m.add_u32("qwen4exp.attention.head_count_kv", kKv);
+        m.add_u32("qwen4exp.attention.key_length", kDim);
+        m.add_u32("qwen4exp.attention.value_length", kDim);
+        m.add_u32("qwen4exp.rope.dimension_count", kRot);
+        m.add_f32("qwen4exp.rope.freq_base", 10000000.0f);
+        m.add_u32("qwen4exp.ssm.state_size", kSDim);
+        m.add_u32("qwen4exp.ssm.group_count", kKHeads);
+        m.add_u32("qwen4exp.ssm.time_step_rank", kVHeads);
+        m.add_u32("qwen4exp.ssm.inner_size", kDInner);
+        m.add_u32("qwen4exp.ssm.conv_kernel", kConv);
+        m.add_u32_arr("qwen4exp.attention.recurrent_layers", {1u, 0u, 0u});
+        m.add_u32_arr("qwen4exp.attention.compress_ratios", {0u, 4u, 0u});
+        m.add_u32("qwen4exp.attention.indexer.head_count", kIdxHeads);
+        m.add_u32("qwen4exp.attention.indexer.key_length", kIdxDim);
+        m.add_u32("qwen4exp.attention.indexer.top_k", kIdxTopK);
+        m.add_u32_arr("qwen4exp.ple.layers", {1u});
+        m.add_u32("qwen4exp.ple.ngram_size", kPleNgram);
+        m.add_u32("qwen4exp.ple.heads_per_ngram", kPlePerGram);
+        m.add_u32("qwen4exp.ple.conv_kernel", kPleConvK);
+        m.add_u32("qwen4exp.embedding_length_per_layer_input", kPleHeadDim);
+        m.add_u32("qwen4exp.ple.eos_token_id", 0u);
+        m.add_u32_arr("qwen4exp.ple.layer_multipliers", {131u, 257u, 521u});
+        m.add_u32_arr("qwen4exp.ple.head_offsets", {0u, 16u, 32u, 48u});
+        m.add_u32_arr("qwen4exp.ple.head_vocab_sizes", {16u, 16u, 16u, 16u});
+
+        uint32_t seed = 9100;
+        m.add_q8_0_tensor("token_embd.weight", {kEmbd, kVocab}, ++seed);
+        m.add_q8_0_tensor("output.weight", {kEmbd, kVocab}, ++seed);
+        m.add_f32_tensor("output_hc_norm.weight", {kHcDim}, 1.0f);
+        m.add_q8_0_tensor("output_hc_down.weight", {kHcDim, kHcLr}, ++seed);
+        m.add_q8_0_tensor("output_hc_up.weight", {kHcLr, kHcDim}, ++seed);
+        m.add_q8_0_tensor("per_layer_token_embd.weight", {kPleHeadDim, kPleRows}, ++seed);
+
+        for (uint32_t il = 0; il < kAll; ++il) {
+            const std::string p = "blk." + std::to_string(il) + ".";
+            m.add_f32_tensor(p + "hc_attn_norm.weight", {kHcDim}, 1.0f);
+            m.add_q8_0_tensor(p + "hc_attn_down.weight", {kHcDim, kHcLr}, ++seed);
+            m.add_q8_0_tensor(p + "hc_attn_inject.weight", {kHcDim, kHc}, ++seed);
+            m.add_q8_0_tensor(p + "hc_attn_up.weight", {kHcLr, kHcDim}, ++seed);
+            m.add_f32_tensor(p + "hc_ffn_norm.weight", {kHcDim}, 1.0f);
+            m.add_q8_0_tensor(p + "hc_ffn_down.weight", {kHcDim, kHcLr}, ++seed);
+            m.add_q8_0_tensor(p + "hc_ffn_inject.weight", {kHcDim, kHc}, ++seed);
+            m.add_q8_0_tensor(p + "hc_ffn_up.weight", {kHcLr, kHcDim}, ++seed);
+            if (il == 1) {
+                m.add_q8_0_tensor(p + "ple_key.weight", {kEmbd, kHcDim}, ++seed);
+                m.add_q8_0_tensor(p + "ple_value.weight", {kEmbd, kEmbd}, ++seed);
+                m.add_f32_tensor(p + "ple_norm_key.weight", {kHcDim}, 1.0f);
+                m.add_f32_tensor(p + "ple_norm_query.weight", {kHcDim}, 1.0f);
+                m.add_f32_tensor(p + "ple_norm_conv.weight", {kHcDim}, 1.0f);
+                m.add_f32_tensor(p + "ple_conv1d.weight", {kPleConvK, kHcDim}, 0.2f);
+                m.add_q8_0_tensor(p + "indexer.q_proj.weight", {kEmbd, kIdxHeads * kIdxDim}, ++seed);
+                m.add_q8_0_tensor(p + "indexer.k_proj.weight", {kEmbd, kIdxDim}, ++seed);
+                m.add_f32_tensor(p + "indexer.q_norm.weight", {kIdxDim}, 1.0f);
+                m.add_f32_tensor(p + "indexer.k_norm.weight", {kIdxDim}, 1.0f);
+            }
+            if (il == 0) {
+                m.add_q8_0_tensor(p + "attn_qkv.weight", {kEmbd, kConvDim}, ++seed);
+                m.add_q8_0_tensor(p + "attn_gate.weight", {kEmbd, kDInner}, ++seed);
+                m.add_q8_0_tensor(p + "ssm_alpha.weight", {kEmbd, kVHeads}, ++seed);
+                m.add_q8_0_tensor(p + "ssm_beta.weight", {kEmbd, kVHeads}, ++seed);
+                m.add_f32_tensor(p + "ssm_conv1d.weight", {kConv, kConvDim}, 0.15f);
+                m.add_f32_tensor(p + "ssm_dt.bias", {kVHeads}, 0.0f);
+                m.add_f32_tensor(p + "ssm_a", {kVHeads}, -0.4f);
+                m.add_f32_tensor(p + "ssm_norm.weight", {kSDim}, 1.0f);
+                m.add_q8_0_tensor(p + "ssm_out.weight", {kDInner, kEmbd}, ++seed);
+            } else {
+                m.add_q8_0_tensor(p + "attn_q.weight", {kEmbd, 2 * kHead * kDim}, ++seed);
+                m.add_q8_0_tensor(p + "attn_k.weight", {kEmbd, kKv * kDim}, ++seed);
+                m.add_q8_0_tensor(p + "attn_v.weight", {kEmbd, kKv * kDim}, ++seed);
+                m.add_f32_tensor(p + "attn_q_norm.weight", {kDim}, 1.0f);
+                m.add_f32_tensor(p + "attn_k_norm.weight", {kDim}, 1.0f);
+                m.add_q8_0_tensor(p + "attn_output.weight", {kHead * kDim, kEmbd}, ++seed);
+            }
+            m.add_f32_tensor(p + "ffn_gate_inp.weight", {kEmbd, kExp}, 0.02f);
+            m.add_f32_tensor(p + "ffn_gate_inp_shexp.weight", {kEmbd}, 0.02f);
+            m.add_q8_0_tensor(p + "ffn_gate_shexp.weight", {kEmbd, kFfSh}, ++seed);
+            m.add_q8_0_tensor(p + "ffn_up_shexp.weight", {kEmbd, kFfSh}, ++seed);
+            m.add_q8_0_tensor(p + "ffn_down_shexp.weight", {kFfSh, kEmbd}, ++seed);
+            m.add_q8_0_tensor(p + "ffn_gate_up_exps.weight", {kEmbd, 2 * kFfExp, kExp}, ++seed);
+            m.add_q8_0_tensor(p + "ffn_down_exps.weight", {kFfExp, kEmbd, kExp}, ++seed);
+        }
+        const std::string mp = "blk." + std::to_string(kTrunk) + ".";
+        m.add_q8_0_tensor(mp + "nextn.eh_proj.weight", {2 * kEmbd, kEmbd}, ++seed);
+        m.add_f32_tensor(mp + "nextn.enorm.weight", {kEmbd}, 1.0f);
+        m.add_f32_tensor(mp + "nextn.hnorm.weight", {kHcDim}, 1.0f);
+        m.add_f32_tensor(mp + "nextn.hc_head_norm.weight", {kHcDim}, 1.0f);
+        m.add_q8_0_tensor(mp + "nextn.hc_head_down.weight", {kHcDim, kHcLr}, ++seed);
+        m.add_q8_0_tensor(mp + "nextn.hc_head_up.weight", {kHcLr, kHcDim}, ++seed);
+        m.write(path);
+    }
+}
+
+static void exact_hostkv_batch_mtp_regression(const fs::path& path) {
+    const auto feed = [](Engine& e, const std::vector<int32_t>& ids) {
+        for (int off = 0; off < (int) ids.size(); off += 64)
+            e.eval(ids.data() + off, std::min(64, (int) ids.size() - off), off + 64 >= (int) ids.size());
+    };
+    std::vector<int32_t> a(300), b(310);
+    for (size_t i = 0; i < a.size(); ++i) a[i] = (int32_t)((i * 7 + 3) % 256);
+    for (size_t i = 0; i < b.size(); ++i) b[i] = (int32_t)((i * 11 + 17) % 256);
+    struct Result { bool enabled = false, resumed = false; std::vector<int32_t> drafts; std::vector<std::vector<float>> logits; };
+    auto run = [&](bool host) {
+        Options o;
+        o.model = path.string(); o.max_context = 512; o.prompt_batch = 64;
+        o.kv_grow = true; o.kv_format = KvFmt::kQ8_0; o.batch = 2;
+        o.batch_mtp = true; o.graphs = false;
+        if (host) { o.kv_resident = 128 + 4 * (32 + 16); o.kv_block_cache = 32; o.kv_block_bypass = 16; }
+        auto e = Engine::open(o);
+        Result out;
+        out.enabled = e->steps_guesses() && (!host || e->exact_host_kv_enabled());
+        if (!out.enabled) return out;
+        e->bind(0); feed(*e, a); e->copy_seq(0, 1);
+        e->bind(0); e->reset(); feed(*e, b); e->copy_seq(0, 2);
+        for (int k = 0; k < 6; ++k) {
+            const int seqs[2] = {1, 2};
+            const int32_t ids[2] = {(19 * k + 5) % 256, (23 * k + 9) % 256};
+            if (k == 2) {
+                // One non-drafted step creates a gap before the next draft_many.
+                e->step(seqs, ids, 2);
+                for (int row = 0; row < 2; ++row)
+                    out.logits.emplace_back(e->logits_of(row), e->logits_of(row) + e->n_vocab());
+                e->bind(0);
+                continue;
+            }
+            int32_t guesses[2] = {-1, -1};
+            e->draft_many(seqs, ids, 2, guesses);
+            if (k == 0 && (guesses[0] < 0 || guesses[1] < 0))
+                throw std::runtime_error("draft_many did not produce two initial guesses");
+            if (k > 2 && guesses[0] >= 0 && guesses[1] >= 0) out.resumed = true;
+            out.drafts.insert(out.drafts.end(), guesses, guesses + 2);
+            e->step(seqs, ids, 2, guesses);
+            const int n_rows = 2 + (guesses[0] >= 0) + (guesses[1] >= 0);
+            for (int r = 0; r < n_rows; ++r)
+                out.logits.emplace_back(e->logits_of(r), e->logits_of(r) + e->n_vocab());
+            const int kept[2] = {1 + (guesses[0] >= 0 ? (k % 2) : 0),
+                                 1 + (guesses[1] >= 0 ? 1 - (k % 2) : 0)};
+            e->keep_step(kept);
+            e->bind(0);
+        }
+        return out;
+    };
+    bool enabled = false, parity = false;
+    double diff = -1;
+    try {
+        const Result h = run(true); enabled = h.enabled;
+        if (enabled) {
+            const Result d = run(false);
+            if (d.enabled && h.resumed && d.resumed && h.drafts == d.drafts && h.logits.size() == d.logits.size() && !h.logits.empty()) {
+                diff = 0;
+                for (size_t r = 0; r < h.logits.size(); ++r)
+                    for (size_t v = 0; v < h.logits[r].size(); ++v) {
+                        const float x = h.logits[r][v], y = d.logits[r][v];
+                        diff = !std::isfinite(x) || !std::isfinite(y) ? std::numeric_limits<double>::infinity()
+                                                                    : std::max(diff, std::fabs((double) x - y));
+                    }
+                parity = std::isfinite(diff) && diff < 1e-3;
+            }
+        }
+    } catch(const std::exception& e) { std::fprintf(stderr, "  exact host KV batch MTP: %s\n", e.what()); }
+    expect(enabled, "Qwen4 batch exact host KV MTP: host cache and batched drafter enabled");
+    expect(parity, "Qwen4 batch exact host KV MTP: drafts and logits match dense after mixed keep lengths");
+    if (!parity) std::fprintf(stderr, "  batch MTP host KV max |dlogit| %g\n", diff);
+}
+
+int main(int argc, char** argv) {
+    if (argc == 2 && std::string(argv[1]) == "--exact-hostkv-batch-mtp") {
+        int n_dev = 0;
+        if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev <= 0) return 77;
+        TempDir tmp;
+        const fs::path path = tmp.path / "qwen4-exact-hostkv-batch-mtp.gguf";
+        write_exact_hostkv_mtp_fixture(path);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+        q4_qsa_v3_override(0);
+#endif
+        exact_hostkv_batch_mtp_regression(path);
+        std::printf("%d checks, %d failed\n", checks, failed);
+        return failed ? 1 : 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--exact-hostkv-batch") {
+        int n_dev = 0;
+        if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev <= 0) return 77;
+        TempDir tmp;
+        const fs::path path = tmp.path / "qwen4-exact-hostkv-batch.gguf";
+        write_synthetic_qwen4_nvfp4(path);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+        q4_qsa_v3_override(0);
+#endif
+        exact_hostkv_batch_regression(path);
+        std::printf("%d checks, %d failed\n", checks, failed);
+        return failed ? 1 : 0;
+    }
+
     // 1. Cross-TU ABI layout parity & mismatch detection (#439, #448, #492).
     {
         Options o;
@@ -1981,6 +2274,12 @@ int main() {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
                 q4_qsa_v3_override(0);
 #endif
+                exact_hostkv_batch_regression(qwen4_path);
+                {
+                    const fs::path mtp_path = tmp.path / "qwen4-exact-hostkv-batch-mtp.gguf";
+                    write_exact_hostkv_mtp_fixture(mtp_path);
+                    exact_hostkv_batch_mtp_regression(mtp_path);
+                }
                 for (const HkFmt& F : {HkFmt{KvFmt::kQ8_0, "q8_0"}, HkFmt{KvFmt::kFp16, "fp16"}, HkFmt{KvFmt::kNvfp4, "nvfp4"}, HkFmt{KvFmt::kQ4_0, "q4_0"}}) {
                 const std::string P = std::string("Host-KV cache (") + F.name + "): ";
                 std::vector<float> ref_prompt, ref_5, ref_12;

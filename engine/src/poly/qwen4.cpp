@@ -2126,12 +2126,29 @@ void Qwen4::alloc_caches() {
                 S.k_scales = (uint16_t*) kv_alloc(scales_row, 1);
                 S.v_codes = (int8_t*) kv_alloc(codes_row, 1);
                 S.v_scales = (uint16_t*) kv_alloc(scales_row, 1);
-                if (ring > 0 && !axes_) {
+                if (ring > 0 && (!axes_ || opt_.batch > 0)) {
                     const size_t full = (size_t) opt_.max_context;
-                    S.h_k_codes = (int8_t*) hmalloc(full * codes_row, "pinned RAM attention k_codes", hk_live);
-                    S.h_k_scales = (uint16_t*) hmalloc(full * scales_row, "pinned RAM attention k_scales", hk_live);
-                    S.h_v_codes = (int8_t*) hmalloc(full * codes_row, "pinned RAM attention v_codes", hk_live);
-                    S.h_v_scales = (uint16_t*) hmalloc(full * scales_row, "pinned RAM attention v_scales", hk_live);
+                    if (opt_.batch > 0) {
+                        if (batch_host_q8_.empty()) batch_host_q8_.resize((size_t) opt_.batch + 1);
+                        auto& host = batch_host_q8_.at((size_t) bound_);
+                        if (host.empty()) host.resize(slots_.size());
+                        CacheSlot& H = host.at(si);
+                        if (!H.h_k_codes) {
+                            H.h_k_codes = (int8_t*) hmalloc(full * codes_row, "batch pinned RAM attention k_codes", hk_live);
+                            H.h_k_scales = (uint16_t*) hmalloc(full * scales_row, "batch pinned RAM attention k_scales", hk_live);
+                            H.h_v_codes = (int8_t*) hmalloc(full * codes_row, "batch pinned RAM attention v_codes", hk_live);
+                            H.h_v_scales = (uint16_t*) hmalloc(full * scales_row, "batch pinned RAM attention v_scales", hk_live);
+                        }
+                        S.h_k_codes = H.h_k_codes;
+                        S.h_k_scales = H.h_k_scales;
+                        S.h_v_codes = H.h_v_codes;
+                        S.h_v_scales = H.h_v_scales;
+                    } else {
+                        S.h_k_codes = (int8_t*) hmalloc(full * codes_row, "pinned RAM attention k_codes", hk_live);
+                        S.h_k_scales = (uint16_t*) hmalloc(full * scales_row, "pinned RAM attention k_scales", hk_live);
+                        S.h_v_codes = (int8_t*) hmalloc(full * codes_row, "pinned RAM attention v_codes", hk_live);
+                        S.h_v_scales = (uint16_t*) hmalloc(full * scales_row, "pinned RAM attention v_scales", hk_live);
+                    }
                 }
             } else {
                 S.keys = (uint16_t*) kv_alloc(row, 1);
@@ -2807,6 +2824,22 @@ void Qwen4::reset_call() {
 void Qwen4::on_copy_seq(int from, int to) {
     qsa_gather_epoch_ = 0;   // the copy rewrites to's cells
     qsa_gather_owner_ = nullptr;
+    if (from != to && !batch_host_q8_.empty()) {
+        const auto& src = batch_host_q8_.at((size_t) from);
+        auto& dst = batch_host_q8_.at((size_t) to);
+        if (src.size() != dst.size()) throw std::logic_error("batch host KV: sequence layout mismatch");
+        const size_t codes = (size_t) pos_ * n_kv_ * head_dim_;
+        const size_t scales = codes / 32 * sizeof(uint16_t);
+        for (size_t i = 0; i < src.size(); ++i) {
+            if (!src[i].h_k_codes) continue;
+            std::memcpy(dst[i].h_k_codes, src[i].h_k_codes, codes);
+            std::memcpy(dst[i].h_v_codes, src[i].h_v_codes, codes);
+            std::memcpy(dst[i].h_k_scales, src[i].h_k_scales, scales);
+            std::memcpy(dst[i].h_v_scales, src[i].h_v_scales, scales);
+        }
+        // Device ring rows were copied by Engine; cache entries for other rows are not trusted.
+        hk_clear_all();
+    }
 #if defined(STRATA_GPU_METAL)
     if (to == mtp_chain_bound_) {
         mtp_chain_n_ = 0;
@@ -6811,13 +6844,30 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
             continue;
         }
         if (ring > 0) {
-            store_ring(S, r.pos, m, k_ + (size_t) i * kv, v_ + (size_t) i * kv);
+            CacheSlot T = S;
+            if (!batch_host_q8_.empty()) {
+                const CacheSlot& H = batch_host_q8_.at((size_t) r.seq).at((size_t) slot_idx);
+                T.h_k_codes = H.h_k_codes;
+                T.h_v_codes = H.h_v_codes;
+                T.h_k_scales = H.h_k_scales;
+                T.h_v_scales = H.h_v_scales;
+                T.k_codes = (int8_t*) seq_buf(r.seq, S.k_codes);
+                T.v_codes = (int8_t*) seq_buf(r.seq, S.v_codes);
+                T.k_scales = (uint16_t*) seq_buf(r.seq, S.k_scales);
+                T.v_scales = (uint16_t*) seq_buf(r.seq, S.v_scales);
+                if (S.hk_ent) T.hk_ent = (uint64_t*) seq_buf(r.seq, S.hk_ent);
+                // Shared staging and gather scratch cannot retain identity across sequence switches.
+                qsa_gather_epoch_ = 0;
+                qsa_gather_owner_ = nullptr;
+                prefetched_il_ = -1;
+            }
+            store_ring(T, r.pos, m, k_ + (size_t) i * kv, v_ + (size_t) i * kv);
             if (store_only) continue;
             if (B.idx_block > 0 && r.pos + m > qsa_dense_limit(B.idx_block))
-                attn_stream_qsa(B, S, slot_idx, r.pos, m, q_ + (size_t) i * hq, att_ + (size_t) i * hq,
+                attn_stream_qsa(B, T, slot_idx, r.pos, m, q_ + (size_t) i * hq, att_ + (size_t) i * hq,
                                 idx_q_ + (size_t) i * iq, (const float*) seq_buf(r.seq, S.idx_pool));
             else
-                attn_stream_dense(S, slot_idx, r.pos, m, q_ + (size_t) i * hq, att_ + (size_t) i * hq);
+                attn_stream_dense(T, slot_idx, r.pos, m, q_ + (size_t) i * hq, att_ + (size_t) i * hq);
             continue;
         }
         Kvq8 kq{}, vq{};
@@ -9036,6 +9086,32 @@ void Qwen4::block_rows(int64_t pos, int n) {
 }
 
 void Qwen4::on_zero_draft_gap(int64_t from, int64_t to) {
+    if (!batch_host_q8_.empty() && kv_ring() > 0) {
+        // The generic dense gap writer cannot address logical positions beyond the device ring.
+        const int64_t ring = kv_ring();
+        const size_t codes = (size_t) n_kv_ * head_dim_;
+        const size_t scales = codes / 32 * sizeof(uint16_t);
+        const size_t count = (size_t) (to - from);
+        sync_st("batch host KV draft gap");
+        for (const CacheSlot& S : slots_) {
+            if (S.il != n_layer_ || !runs(S.il) || !S.h_k_codes) continue;
+            auto clear_plane = [&](void* gpu, void* host, size_t bytes) {
+                std::memset((uint8_t*) host + (size_t) from * bytes, 0, count * bytes);
+                const size_t n = std::min(count, (size_t) ring);
+                const size_t begin = count >= (size_t) ring ? 0 : (size_t) (from % ring);
+                const size_t first = std::min(n, (size_t) ring - begin);
+                ck(cudaMemsetAsync((uint8_t*) gpu + begin * bytes, 0, first * bytes, cs(st_)), "batch host KV draft gap ring");
+                if (n > first)
+                    ck(cudaMemsetAsync(gpu, 0, (n - first) * bytes, cs(st_)), "batch host KV draft gap wrap");
+            };
+            clear_plane(S.k_codes, S.h_k_codes, codes);
+            clear_plane(S.v_codes, S.h_v_codes, codes);
+            clear_plane(S.k_scales, S.h_k_scales, scales);
+            clear_plane(S.v_scales, S.h_v_scales, scales);
+        }
+        hk_clear_all();
+        return;
+    }
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
     if (!kv_rs_ || !draft_) return;
     const size_t width = (size_t) n_kv_ * head_dim_;

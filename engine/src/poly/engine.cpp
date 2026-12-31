@@ -3696,7 +3696,7 @@ void Engine::copy_seq(int from, int to, bool transfer) {
         hold(to);
         bool moved = false;
 #if defined(_WIN32) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
-        if (transfer && pos > 0 && !split_ && !next_ && vmm_ && pool_on_ && !kv_.empty()
+        if (transfer && pos > 0 && opt_.kv_resident == 0 && !split_ && !next_ && vmm_ && pool_on_ && !kv_.empty()
                 && kv_.front().device_limit != SIZE_MAX && kv_lazy_.empty() && !basinkv_paged()) {
             // Device addresses are embedded in captured graphs and the QSA
             // segment table. Preserve both sets of addresses. Transfer only
@@ -3749,7 +3749,8 @@ void Engine::copy_seq(int from, int to, bool transfer) {
         for (size_t i = 0; i < bufs_.size(); ++i) {
             const Buf& b = src[i];
             if (moved && b.per) continue;
-            const size_t bytes = b.per ? (size_t) ((pos + b.per - 1) / b.per) * b.bytes : b.bytes;
+            const int64_t copy_rows = opt_.kv_resident > 0 ? std::min<int64_t>(pos, opt_.kv_resident) : pos;
+            const size_t bytes = b.per ? (size_t) ((copy_rows + b.per - 1) / b.per) * b.bytes : b.bytes;
             if (bytes) ck(cudaMemcpyAsync(bufs_[i].p, b.p, bytes, cudaMemcpyDeviceToDevice, cs(st_)), "copy_seq");
         }
         ck(cudaMemcpyAsync(state_, state, state_n_ * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)), "copy_seq");
@@ -8849,7 +8850,15 @@ void Engine::load(const Options& o) {
     gpu::metal::set_scoped_residency(o.metal_balanced);
 #endif
     opt_ = o;
-    if ((!opt_.kv_grow || opt_.batch > 0) && opt_.kv_resident > 0) opt_.kv_resident = opt_.kv_block_cache = 0;
+    // Experimental exact Q8 host cache for eager batch steps. Other formats and staged layout remain unsupported.
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    const bool exact_batch_host = opt_.batch > 0 && opt_.kv_block_cache > 0 &&
+                                  opt_.kv_format == KvFmt::kQ8_0 && opt_.kv_stage_above == 0 && !opt_.graphs;
+#else
+    const bool exact_batch_host = false;
+#endif
+    if ((!opt_.kv_grow || (opt_.batch > 0 && !exact_batch_host)) && opt_.kv_resident > 0)
+        opt_.kv_resident = opt_.kv_block_cache = 0;
     kv_staged_ = kv_demoted_ = false;
     if (opt_.kv_block_cache > 0 && opt_.kv_resident >= opt_.max_context) {
         // the ring, cache and bypass hold the whole context: nothing would ever be cut (and a staged cut would find no mirror to
@@ -25565,6 +25574,8 @@ void Engine::zero_draft_gap(int64_t from, int64_t to) {
     cover(to);
     for (const Buf& b : bufs_) {
         if (!b.draft || !b.p) continue;
+        // Ring rows are modulo the resident window; the architecture also owns the pinned mirror.
+        if (b.per > 0 && opt_.batch > 0 && opt_.kv_resident > 0 && opt_.kv_block_cache > 0) continue;
         if (b.per > 0) {
             const size_t first_slot = (size_t) (from / b.per);
             const size_t end_slot = (size_t) ((to + b.per - 1) / b.per);
