@@ -33,7 +33,13 @@
 namespace strata::quant::avx2 {
 // Defined in quant/x86/dot_avx2.cpp. dst[q] = min(g[q]*gs, limit) / (1 + exp(-g)) * clamp(u[q]*us, -limit, limit).
 // AVX2+FMA polynomial expf: max relative error ~1.2e-7 vs std::exp (guarded by STRATA_POLY_CPU_FAST_SILU).
+#if defined(_MSC_VER)
+// MSVC encodes __restrict pointer qualifiers in the decorated name.
+void poly_silu_span_avx2(int n, float* __restrict dst, const float* __restrict g, const float* __restrict u,
+                          float g_scale, float u_scale, float limit);
+#else
 void poly_silu_span_avx2(int n, float* dst, const float* g, const float* u, float g_scale, float u_scale, float limit);
+#endif
 }  // namespace strata::quant::avx2
 #endif
 

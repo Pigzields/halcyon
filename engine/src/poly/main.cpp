@@ -4713,10 +4713,12 @@ int serve(Session& ss, double idle_seconds = 0.0) {
         std::fflush(stdout);
     };
     const auto drain_bstop_active = [&]() {
-        for (const std::string& l : lines.take_if("BSTOP ", [&](const std::string& s) {
-                 const int b = std::atoi(s.c_str() + 6);
-                 return !(b >= 0 && b < (int) slots.size() && b == admit);
-             })) {
+        const auto should_stop = [&](const std::string& s) {
+            const int b = std::atoi(s.c_str() + 6);
+            return !(b >= 0 && b < (int) slots.size() && b == admit);
+        };
+        const auto pending = lines.take_if("BSTOP ", should_stop);
+        for (const std::string& l : pending) {
             const int b = std::atoi(l.c_str() + 6);
             cancel_slot(b);
         }
