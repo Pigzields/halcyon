@@ -744,7 +744,6 @@ __global__ void kv_ring_kernel(const float* kin, const float* vin, const float* 
     const int r = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
     const float gval = gk[d];
     poly_pdl_wait();
-    poly_pdl_trigger();
     __shared__ float red[4];
     __shared__ float y[kHd];
     const float x = kin[((size_t) r * heads + h) * kHd + d];
@@ -761,6 +760,7 @@ __global__ void kv_ring_kernel(const float* kin, const float* vin, const float* 
     kring[at] = d < 64 ? v * c - y[d + 64] * sn : v * c + y[d - 64] * sn;
     vring[at] = vin[((size_t) r * heads + h) * kHd + d];
     if (tag != nullptr && h == 0 && d == 0) tag[slot] = ((int64_t) *epoch_ptr << 32) | (int64_t) pos[r];
+    poly_pdl_trigger();
 }
 
 __global__ void kv_ring_bf16_kernel(const float* kin, const float* vin, const float* __restrict__ gk, const int32_t* pos,
@@ -770,7 +770,6 @@ __global__ void kv_ring_bf16_kernel(const float* kin, const float* vin, const fl
     const int r = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
     const float gval = gk[d];
     poly_pdl_wait();
-    poly_pdl_trigger();
     __shared__ float red[4];
     __shared__ float y[kHd];
     const float x = kin[((size_t) r * heads + h) * kHd + d];
@@ -788,6 +787,7 @@ __global__ void kv_ring_bf16_kernel(const float* kin, const float* vin, const fl
     kring[at] = df2_f2bf16(kr);
     vring[at] = df2_f2bf16(vin[((size_t) r * heads + h) * kHd + d]);
     if (tag != nullptr && h == 0 && d == 0) tag[slot] = ((int64_t) *epoch_ptr << 32) | (int64_t) pos[r];
+    poly_pdl_trigger();
 #else
     (void) kin; (void) vin; (void) gk; (void) pos; (void) table;
     (void) kring; (void) vring; (void) slots; (void) heads; (void) eps; (void) tag; (void) epoch_ptr;
@@ -798,12 +798,12 @@ __global__ void save_spec_kv_bf16_kernel(const float* __restrict__ kblk, const f
                                          uint16_t* __restrict__ sk, uint16_t* __restrict__ sv, int count) {
 #if POLY_DF2_TC_SM80
     poly_pdl_wait();
-    poly_pdl_trigger();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < count) {
         sk[i] = df2_f2bf16(kblk[i]);
         sv[i] = df2_f2bf16(vblk[i]);
     }
+    poly_pdl_trigger();
 #else
     (void) kblk; (void) vblk; (void) sk; (void) sv; (void) count;
 #endif
@@ -812,12 +812,12 @@ __global__ void save_spec_kv_bf16_kernel(const float* __restrict__ kblk, const f
 __global__ void save_spec_kv_f32_kernel(const float* __restrict__ kblk, const float* __restrict__ vblk,
                                         float* __restrict__ sk, float* __restrict__ sv, int count) {
     poly_pdl_wait();
-    poly_pdl_trigger();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < count) {
         sk[i] = kblk[i];
         sv[i] = vblk[i];
     }
+    poly_pdl_trigger();
 }
 
 // ============================================================================
