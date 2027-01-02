@@ -557,6 +557,9 @@ private:
 
     std::vector<Block> blocks_;
     std::vector<CacheSlot> slots_;
+    // Pinned Q8 mirrors owned by sequence instead of by the currently bound CacheSlot.
+    // Only the four host-plane fields are populated. Engine owns the allocations.
+    std::vector<std::vector<CacheSlot>> batch_host_q8_;
     std::vector<bool> rec_layers_;
     std::vector<int> compress_ratios_;
     GrWeights out_hc_;

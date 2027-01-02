@@ -4713,10 +4713,12 @@ int serve(Session& ss, double idle_seconds = 0.0) {
         std::fflush(stdout);
     };
     const auto drain_bstop_active = [&]() {
-        for (const std::string& l : lines.take_if("BSTOP ", [&](const std::string& s) {
-                 const int b = std::atoi(s.c_str() + 6);
-                 return !(b >= 0 && b < (int) slots.size() && b == admit);
-             })) {
+        const auto should_stop = [&](const std::string& s) {
+            const int b = std::atoi(s.c_str() + 6);
+            return !(b >= 0 && b < (int) slots.size() && b == admit);
+        };
+        const auto pending = lines.take_if("BSTOP ", should_stop);
+        for (const std::string& l : pending) {
             const int b = std::atoi(l.c_str() + 6);
             cancel_slot(b);
         }
@@ -7383,7 +7385,14 @@ int main(int argc, char** argv) {
             return 2;
         }
         o.kv_stage_above = kv_block_stage_arg >= 0 ? kv_block_stage_arg : kDefaultStageAbove;
-        if (!o.kv_grow || o.batch > 0) {
+        // The initial exact batch host cache is opt-in: unstaged Q8, eager steps, CUDA only.
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+        const bool exact_batch_host = o.batch > 0 && o.kv_format == KvFmt::kQ8_0 &&
+                                      o.kv_stage_above == 0 && !o.graphs;
+#else
+        const bool exact_batch_host = false;
+#endif
+        if (!o.kv_grow || (o.batch > 0 && !exact_batch_host)) {
             std::fprintf(stderr, "strata-poly: %s takes precedence over --kv-block-cache (caches fully resident in VRAM); "
                                  "--kv-block-cache and --kv-block-stage-above are off\n", !o.kv_grow ? "--kv-whole" : "--batch");
             o.kv_block_cache = o.kv_stage_above = 0;
@@ -7397,8 +7406,18 @@ int main(int argc, char** argv) {
         o.kv_resident = 0;
     }
     if (o.batch > 0 && o.kv_resident > 0) {
-        std::fprintf(stderr, "strata-poly: --batch takes precedence over --kv-resident (caches resident in VRAM)\n");
-        o.kv_resident = 0;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+        const bool exact_batch_host = o.kv_block_cache > 0 && o.kv_format == KvFmt::kQ8_0 &&
+                                      o.kv_stage_above == 0 && !o.graphs;
+#else
+        const bool exact_batch_host = false;
+#endif
+        if (exact_batch_host) {
+            std::fprintf(stderr, "strata-poly: experimental exact Q8 host KV with eager batch slots enabled\n");
+        } else {
+            std::fprintf(stderr, "strata-poly: --batch takes precedence over --kv-resident (caches resident in VRAM)\n");
+            o.kv_resident = 0;
+        }
     }
     // over --tail-skip, as Strata's engine reads it: =0 turns a model's default off
     if (const char* v = std::getenv("STRATA_ROUTE_TAIL_SKIP")) o.tail_skip = std::atoi(v);
